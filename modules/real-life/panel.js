@@ -2,12 +2,14 @@ const { useState, useEffect } = React
 const { Card, Btn, Switch, Row, Select, Range, Empty } = ui
 
 const MODULE_DESC =
-  '让你的bot拥有真人一般的作息和生理状态！目前支持：任意昼夜作息睡眠与AI动态做梦、一日三餐饥饿与自主加餐、喝水与上厕所暂离、洗澡吹头发、28天生理周期（痛经怕冷与投喂哄人互动），以及全自动自主/日常自主/被动听令三模式。'
+  '让你的bot拥有真人一般的作息和生理状态！目前支持：任意昼夜作息睡眠与AI动态做梦、暂离/睡眠外发延迟排队补发、一日三餐饥饿与自主加餐、喝水与上厕所暂离、洗澡吹头发、28天生理周期（痛经怕冷与投喂哄人互动），以及全自动自主/日常自主/被动听令三模式。'
 
 const DEFAULT_CFG = {
   enabled: true,
   groupEnabled: false,
   autonomyMode: 'daily',
+  awayOutboundMode: 'queue',
+  outboundQueueMax: 20,
   heartbeatSec: 30,
   chatIdleMinutes: 15,
   forceReplyCount: 4,
@@ -310,6 +312,20 @@ return function RealLifePanel({ settings = {}, draftSettings, setSettings, save,
     toast(r?.message || '已结算', 'ok')
   }
 
+  const doFlushOutbound = async () => {
+    const r = await safeCall('/outbound/flush', {})
+    if (!r) return
+    if (r?.state) setSnap(r.state)
+    toast(r?.message || '已补发暂存外发', r?.ok ? 'ok' : 'err')
+  }
+
+  const doClearOutbound = async () => {
+    const r = await safeCall('/outbound/clear', {})
+    if (!r) return
+    if (r?.state) setSnap(r.state)
+    toast(r?.message || '已清空暂存外发', 'ok')
+  }
+
   const saveManual = async () => {
     if (!dirtyCount) return toast('还没有改动任何数值', 'err')
     const r = await safeCall('/update', draftPatch)
@@ -412,7 +428,7 @@ return function RealLifePanel({ settings = {}, draftSettings, setSettings, save,
               )
             )
           : null,
-        snap.mode !== 'awake' || snap.pendingAway || snap.pendingSleep || queuedTotal > 0
+        snap.mode !== 'awake' || snap.pendingAway || snap.pendingSleep || queuedTotal > 0 || (snap.outboundQueueCount || 0) > 0
           ? h(
               'div',
               { style: boxStyle },
@@ -422,16 +438,24 @@ return function RealLifePanel({ settings = {}, draftSettings, setSettings, save,
                 h(
                   'span',
                   { style: { fontSize: 13 } },
-                  snap.mode === 'away'
+                  (snap.mode === 'away'
                     ? `正在「${snap.away?.label}」，暂存私聊 ${snap.awayQueue.length} 条（连发 ${snap.forceReplyCount || 4} 条自动强制中断秒回）`
                     : snap.mode === 'asleep'
                       ? `正在睡觉（预计 ${snap.sleep?.plannedWakeHm} 醒），未读消息 ${snap.missedWhileAsleep.length} 条`
                       : snap.pendingSleep
                         ? `已挂起动作：回完晚安/午安后将进入「${snap.pendingSleep.label}」`
-                        : `已挂起动作：回完当前私聊后将「${snap.pendingAway?.label}」`
+                        : snap.pendingAway
+                          ? `已挂起动作：回完当前私聊后将「${snap.pendingAway?.label}」`
+                          : '当前已清醒') +
+                    ((snap.outboundQueueCount || 0) > 0 ? ` | 📦 待补发外发 ${snap.outboundQueueCount} 条` : '')
                 ),
                 h('div', { className: 'ab-spacer' }),
-                h(Btn, { small: true, kind: 'primary', onClick: doSettle }, '⚡ 立即归来 / 叫醒并结算回复')
+                snap.mode === 'awake' && !snap.pendingAway && !snap.pendingSleep && (snap.outboundQueueCount || 0) > 0
+                  ? h(Btn, { small: true, kind: 'primary', onClick: doFlushOutbound }, '📤 立即补发外发')
+                  : h(Btn, { small: true, kind: 'primary', onClick: doSettle }, '⚡ 立即归来 / 叫醒并结算回复'),
+                (snap.outboundQueueCount || 0) > 0
+                  ? h(Btn, { small: true, kind: 'ghost', onClick: doClearOutbound }, '清空外发队列')
+                  : null
               )
             )
           : null,
@@ -598,6 +622,39 @@ return function RealLifePanel({ settings = {}, draftSettings, setSettings, save,
               ],
             })
           : null
+      ),
+      h(
+        Row,
+        {
+          label: '暂离 / 睡眠期间的主动外发',
+          hint: '控制暂离或睡觉时拦下的其他模块外发（如 RSS、B站/小黑盒分享、目的引擎搭话）：排队保留原始消息段并在醒来/回来后按顺序补发，或直接丢弃',
+        },
+        Select
+          ? h(Select, {
+              value: curCfg.awayOutboundMode || 'queue',
+              onChange: (v) => putCfg({ awayOutboundMode: v }),
+              options: [
+                { value: 'queue', label: '排队后补发（醒来/回来后按序补发，不丢分享，推荐）' },
+                { value: 'drop', label: '直接丢弃（静默拦截不补发）' },
+              ],
+            })
+          : null
+      ),
+      h(
+        Row,
+        {
+          label: '暂存外发队列上限',
+          hint: '暂离或睡眠期间最多排队的条数（默认 20 条）；超出上限时自动丢弃最旧一条并记录日志',
+        },
+        h(CfgNum, {
+          value: curCfg.outboundQueueMax,
+          fallback: 20,
+          min: 1,
+          max: 100,
+          step: 1,
+          unit: ' 条',
+          onChange: (v) => putCfg({ outboundQueueMax: v }),
+        })
       ),
       h(
         Row,

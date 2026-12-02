@@ -3,7 +3,8 @@
 
 import { join } from 'node:path'
 import { wallTime, shiftYmd, daysBetweenYmd } from './lib/clock.mjs'
-import { DEFAULTS, createRealLifeEngine, normalizeAutonomyMode } from './lib/engine.mjs'
+import { DEFAULTS, createRealLifeEngine, normalizeAutonomyMode, normalizeOutboundMode } from './lib/engine.mjs'
+import { createOutboundQueue } from './lib/outbound-queue.mjs'
 
 function sameOriginOk(req) {
   const h = req?.headers || {}
@@ -60,13 +61,13 @@ const SCENARIO_ALIASES = {
 }
 
 const MODULE_DESC =
-  '让你的bot拥有真人一般的作息和生理状态！目前支持：任意昼夜作息睡眠与AI动态做梦、一日三餐饥饿与自主加餐、喝水与上厕所暂离、洗澡吹头发、28天生理周期（痛经怕冷与投喂哄人互动），以及全自动自主/日常自主/被动听令三模式。'
+  '让你的bot拥有真人一般的作息和生理状态！目前支持：任意昼夜作息睡眠与AI动态做梦、暂离/睡眠外发延迟排队补发、一日三餐饥饿与自主加餐、喝水与上厕所暂离、洗澡吹头发、28天生理周期（痛经怕冷与投喂哄人互动），以及全自动自主/日常自主/被动听令三模式。'
 
 /** @type {import('../aurabot').AurabotModule} */
 export default {
   id: 'real-life',
   name: '生理模块',
-  version: '1.2.1',
+  version: '1.3.0',
   api: 1,
   description: MODULE_DESC,
   flag: 'enabled',
@@ -78,6 +79,13 @@ export default {
   setup(api) {
     const startedAt = Date.now()
     const stateFile = join(api.dataDir(), 'state.json')
+    const outboundFile = join(api.dataDir(), 'outbound-queue.json')
+
+    const outboundQueue = createOutboundQueue({
+      file: outboundFile,
+      getMaxItems: () => api.settings().outboundQueueMax,
+      log: api.log,
+    })
 
     const engine = createRealLifeEngine({
       getSettings: () => api.settings(),
@@ -356,25 +364,67 @@ export default {
       }
     }
 
-    async function settleNow() {
+    async function flushOutboundQueue(reason = '', { delayMs = 1200 } = {}) {
+      if (!outboundQueue.count() || engine.state.mode !== 'awake' || !api.settings().enabled) {
+        return { ok: true, sent: 0, failed: 0, skippedMuted: 0, remaining: outboundQueue.count() }
+      }
+      const cfg = api.config()
+      if (!cfg?.enabled) {
+        return { ok: true, sent: 0, failed: 0, skippedMuted: 0, remaining: outboundQueue.count() }
+      }
+      const sender =
+        typeof api.sendSegments === 'function'
+          ? (cid, segs, note) => api.sendSegments(cid, segs, note)
+          : typeof api.core?.hub?.sendSegments === 'function'
+            ? (cid, segs, note) => api.core.hub.sendSegments(cid, segs, note)
+            : null
+      if (!sender) {
+        api.log.warn('延迟补发跳过：宿主未提供 sendSegments 接口')
+        return { ok: false, sent: 0, failed: 0, skippedMuted: 0, remaining: outboundQueue.count() }
+      }
+      return outboundQueue.flush({
+        canSend: () => Boolean(api.settings().enabled && engine.state.mode === 'awake' && api.config()?.enabled),
+        isMuted: (cid) => Boolean(api.core?.mutes?.muted?.(cid)),
+        delayMs,
+        reason,
+        sendFn: async (item) => {
+          const replayNote = item.note ? `[延迟补发] ${item.note}` : '[延迟补发]'
+          const r = await sender(item.chatId, item.message, replayNote)
+          if (r === false || (r === null && !api.config()?.dryRun)) {
+            return null
+          }
+          return true
+        },
+      })
+    }
+
+    async function settleNow({ outboundDelayMs = 1200 } = {}) {
       if (engine.state.mode === 'away') {
         const res = engine.finishAwayNow(Date.now(), { skipHair: true })
         const pushed = await flushResumedAway(res.label, res.queued)
+        const outRes = await flushOutboundQueue(res.label, { delayMs: outboundDelayMs })
+        const outHint = outRes.sent || outRes.failed ? `，补发暂存外发 ${outRes.sent} 条${outRes.failed ? `（失败 ${outRes.failed} 条）` : ''}` : ''
         return {
           ok: true,
-          message: `已结束暂离（${res.label}），积攒消息 ${res.queued.length} 条${pushed ? '，已触发合并回复' : ''}`,
+          message: `已结束暂离（${res.label}），积攒消息 ${res.queued.length} 条${pushed ? '，已触发合并回复' : ''}${outHint}`,
           queuedCount: res.queued.length,
           pushed,
+          outboundFlushed: outRes.sent,
+          outboundFailed: outRes.failed,
         }
       }
       if (engine.state.mode === 'asleep') {
         const res = engine.wakeUpNow(Date.now(), '手动叫醒')
         const pushed = await flushWakeMissed('睡醒', res.missed, res.dream)
+        const outRes = await flushOutboundQueue('手动叫醒', { delayMs: outboundDelayMs })
+        const outHint = outRes.sent || outRes.failed ? `，补发暂存外发 ${outRes.sent} 条${outRes.failed ? `（失败 ${outRes.failed} 条）` : ''}` : ''
         return {
           ok: true,
-          message: `已把她叫醒（未读消息 ${res.missed.length} 条${pushed ? '，已触发回复' : ''}）`,
+          message: `已把她叫醒（未读消息 ${res.missed.length} 条${pushed ? '，已触发回复' : ''}${outHint}）`,
           missedCount: res.missed.length,
           pushed,
+          outboundFlushed: outRes.sent,
+          outboundFailed: outRes.failed,
         }
       }
       if (engine.state.pendingAway) {
@@ -384,6 +434,15 @@ export default {
       if (engine.state.pendingSleep) {
         const s = engine.activatePendingSleep(Date.now())
         return { ok: true, message: s ? `已立即进入睡眠` : '睡眠锁生效中，未入睡' }
+      }
+      if (outboundQueue.count() > 0) {
+        const outRes = await flushOutboundQueue('手动补发', { delayMs: outboundDelayMs })
+        return {
+          ok: true,
+          message: `已按序补发暂存外发 ${outRes.sent} 条${outRes.failed ? `（失败 ${outRes.failed} 条，已记日志）` : ''}`,
+          outboundFlushed: outRes.sent,
+          outboundFailed: outRes.failed,
+        }
       }
       return { ok: true, message: '她现在本来就醒着在座位上，没有待结算的暂离或睡眠' }
     }
@@ -407,7 +466,13 @@ export default {
           moodText = typeof m.label === 'function' ? m.label() : ''
         }
       } catch {}
-      return { ...snap, moodValue: moodVal, moodLabel: moodText }
+      return {
+        ...snap,
+        moodValue: moodVal,
+        moodLabel: moodText,
+        outboundQueueCount: outboundQueue.count(),
+        outboundQueue: outboundQueue.preview(10),
+      }
     }
 
     function applyManualUpdate(patch = {}) {
@@ -482,9 +547,15 @@ export default {
       }
       if (res.forceReplied) {
         api.log.info(`真人化：主人急召/连发达到阈值（第 ${res.count} 条），已强制中断「${res.label || '暂离'}」立即回消息`)
+        if (outboundQueue.count() > 0) {
+          flushOutboundQueue('急召中断暂离').catch(() => {})
+        }
       }
       if (res.woken) {
         api.log.info(`真人化：她在${res.stage?.label || '睡眠'}中被 ${msg.nickname} 吵醒了（唤醒概率 ${Math.round((res.wakeChance || 0) * 100)}%）`)
+        if (outboundQueue.count() > 0) {
+          flushOutboundQueue('被消息叫醒').catch(() => {})
+        }
       }
       return false
     })
@@ -500,14 +571,34 @@ export default {
       }
     })
 
-    // 4.5 发送出口防穿帮拦截：在洗澡暂离或熟睡期间，拦住内置「主动搭话/目的引擎」等主动外发消息（放行命令 force）
+    // 4.5 发送出口防穿帮拦截：在洗澡暂离或熟睡期间，拦住内置/扩展模块的主动外发消息（放行命令 force），按设置排队延迟补发或直接丢弃
     api.on('send', (message, info) => {
       if (!api.settings().enabled || info?.force) return message
       if (String(info?.chatId || '').startsWith('group:') && !api.settings().groupEnabled) {
         return message
       }
       if (engine.state.mode === 'away' || engine.state.mode === 'asleep') {
-        api.log.debug(`真人化拦截穿帮外发（当前处于 ${engine.state.mode}）：${info?.note || info?.chatId || ''}`)
+        const modeLabel = engine.state.mode === 'away' ? (engine.state.away?.label || '暂离') : '睡眠中'
+        const outboundMode = normalizeOutboundMode(api.settings().awayOutboundMode)
+        if (outboundMode === 'queue') {
+          const res = outboundQueue.enqueue({
+            chatId: info?.chatId,
+            message,
+            note: info?.note || '',
+            reason: modeLabel,
+          })
+          if (res.queued) {
+            api.log.info(
+              `真人化暂存外发（${modeLabel}，队列 ${res.count} 条）：${info?.chatId || ''} ${info?.note || res.item?.textPreview || ''}`.trim()
+            )
+          } else {
+            api.log.debug(
+              `真人化拦截外发未入队（${res.reason || (res.deduplicated ? '去重' : '跳过')}）：${info?.note || info?.chatId || ''}`
+            )
+          }
+        } else {
+          api.log.debug(`真人化拦截穿帮外发并丢弃（当前处于 ${engine.state.mode}）：${info?.note || info?.chatId || ''}`)
+        }
         return null
       }
       return message
@@ -735,10 +826,12 @@ export default {
         const chatTag = s.autonomyMode !== 'free' && s.ownerChatting ? ' | 💬 热聊陪伴保护中' : ''
         const autoBadge = `${autoLabel}${chatTag} | ⏱️ 心跳 ${s.heartbeatSec}s`
         const lockStr = s.activeLocks?.length ? `\n🔒 生效禁令：${s.activeLocks.map((l) => l.label).join('、')}` : ''
+        const outCount = outboundQueue.count()
+        const outStr = outCount ? `\n📦 暂存待补发外发：${outCount} 条（策略：${s.awayOutboundMode === 'drop' ? '直接丢弃' : '排队后补发'}）` : ''
         const buffs = s.cycle.activeBuffs.length ? ` | 照顾生效：${s.cycle.activeBuffs.map((b) => `${b.label}(${b.remainMin}m)`).join('、')}` : ''
         return [
           `【真人状态 | ${s.wallClock}】`,
-          `${modeStr}（${autoBadge}）${lockStr}`,
+          `${modeStr}（${autoBadge}）${lockStr}${outStr}`,
           `🍚 饥饿：${s.hunger}/100（${s.hungerLabel}）| 正餐配额：${s.mealQuota.used}/${s.mealQuota.max} 顿${s.mealQuota.snacks ? `（加餐 ${s.mealQuota.snacks} 次）` : ''}${s.cravings.length ? ` | 馋：${s.cravings.join('、')}` : ''}`,
           `⚡ 精力：${s.energy}/100 | 睡眠：${s.sleepSchedule.sleepAt}~${s.sleepSchedule.wakeAt} | 💧 膀胱：${s.bladder}/100 | 🚿 洗澡：${s.showeredToday ? '已洗' : `未洗(计划 ${s.showerSchedule})`}`,
           `🌸 生理周期：${s.cycle.enabled ? `第 ${s.cycle.dayOfCycle}/${s.cycle.cycleLength} 天 | ${s.cycle.phaseName} | 不适度 ${s.cycle.discomfort}/100${buffs}` : '已关闭'}`,
@@ -888,6 +981,9 @@ export default {
       syncHeartbeat()
       const { actions } = engine.tick()
       if (actions.length) handleEngineActions(actions).catch(() => {})
+      if (engine.state.mode === 'awake' && outboundQueue.count() > 0) {
+        flushOutboundQueue('恢复清醒').catch(() => {})
+      }
       return { ok: true, state: fullSnapshot() }
     })
 
@@ -982,6 +1078,28 @@ export default {
       return { ...r, state: fullSnapshot() }
     })
 
+    api.route('/outbound/flush', async (req) => {
+      if (!sameOriginOk(req)) return deny
+      if (engine.state.mode !== 'awake') {
+        return { ok: false, message: '她当前仍在暂离或睡眠中，请先点击「立即归来 / 叫醒」再补发', state: fullSnapshot() }
+      }
+      const r = await flushOutboundQueue('手动补发')
+      return {
+        ...r,
+        message:
+          r.sent || r.failed
+            ? `补发完成：成功 ${r.sent} 条${r.failed ? `，失败 ${r.failed} 条` : ''}`
+            : '当前没有待补发的暂存外发消息',
+        state: fullSnapshot(),
+      }
+    })
+
+    api.route('/outbound/clear', async (req) => {
+      if (!sameOriginOk(req)) return deny
+      const cleared = outboundQueue.clear()
+      return { ok: true, cleared, message: cleared ? `已清空 ${cleared} 条暂存外发消息` : '暂存外发队列本来就是空的', state: fullSnapshot() }
+    })
+
     // 9. 按可配置的 heartbeatSec（默认 30 秒）推进生理曲线与暂离/睡眠结算，修改设置即时热生效
     let activeHeartbeatSec = 0
     let stopHeartbeat = null
@@ -998,6 +1116,9 @@ export default {
           syncHeartbeat()
           const { actions } = engine.tick()
           if (actions.length) await handleEngineActions(actions)
+          if (engine.state.mode === 'awake' && outboundQueue.count() > 0) {
+            await flushOutboundQueue('恢复清醒')
+          }
         },
         '生理模块心跳'
       )
@@ -1011,7 +1132,7 @@ export default {
 
     const snap = engine.snapshot()
     api.log.info(
-      `生理模块已启动：模式=${snap.mode}，自主=${snap.autonomyMode}，作息=${snap.sleepSchedule.sleepAt}~${snap.sleepSchedule.wakeAt}，饥饿=${snap.hunger}/100，精力=${snap.energy}/100，周期=${snap.cycle.phaseName}（不适度 ${snap.cycle.discomfort}）`
+      `生理模块已启动：模式=${snap.mode}，自主=${snap.autonomyMode}，外发=${snap.awayOutboundMode}（队列 ${outboundQueue.count()}），作息=${snap.sleepSchedule.sleepAt}~${snap.sleepSchedule.wakeAt}，饥饿=${snap.hunger}/100，精力=${snap.energy}/100，周期=${snap.cycle.phaseName}（不适度 ${snap.cycle.discomfort}）`
     )
 
     return {
@@ -1021,6 +1142,9 @@ export default {
       updateValues: (patch) => applyManualUpdate(patch),
       applyScenario: (preset) => applyScenarioWithConfigSync(preset),
       generateDream: (opts) => generateAiDream(opts),
+      flushOutbound: (opts) => flushOutboundQueue(opts?.reason || '手动调用', opts),
+      clearOutboundQueue: () => outboundQueue.clear(),
+      outboundQueueCount: () => outboundQueue.count(),
       handleEngineActions,
       settleNow,
     }

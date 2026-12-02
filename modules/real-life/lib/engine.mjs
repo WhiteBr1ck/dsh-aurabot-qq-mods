@@ -20,6 +20,8 @@ export const DEFAULTS = {
   enabled: true,
   groupEnabled: false, // 默认关闭：仅私聊启用；开启后在群聊也同步拥有作息与生理状态
   autonomyMode: 'daily', // 'free' 全自动模式(想干嘛就干嘛·仅尊显式禁令) | 'daily' 日常自主(闲时自理·聊时请示) | 'passive' 被动听令(全程请示/投喂)
+  awayOutboundMode: 'queue', // 'queue' 暂离/睡眠期间主动外发排队后补发 | 'drop' 直接丢弃
+  outboundQueueMax: 20, // 暂离/睡眠期间外发排队上限（1~100，超出丢弃最旧并记日志）
   heartbeatSec: 30,
   chatIdleMinutes: 15,
   forceReplyCount: 4,
@@ -64,6 +66,12 @@ export function normalizeAutonomyMode(raw) {
   if (s === 'free' || s === 'full' || s === 'auto') return 'free'
   if (s === 'passive') return 'passive'
   return 'daily'
+}
+
+export function normalizeOutboundMode(raw) {
+  const s = String(raw || '').trim().toLowerCase()
+  if (s === 'drop' || s === 'discard') return 'drop'
+  return 'queue'
 }
 
 const DEFAULT_LOCK_MAX_MIN = {
@@ -2106,6 +2114,8 @@ export function createRealLifeEngine({
       enabled: Boolean(c.enabled),
       groupEnabled: Boolean(c.groupEnabled),
       autonomyMode: normalizeAutonomyMode(c.autonomyMode),
+      awayOutboundMode: normalizeOutboundMode(c.awayOutboundMode),
+      outboundQueueMax: Math.round(numCfg(c.outboundQueueMax, 20, 1, 100)),
       aiDream: Boolean(c.aiDream),
       autoSnack: Boolean(c.autoSnack),
       heartbeatSec: Math.round(numCfg(c.heartbeatSec, 30, 5, 300)),

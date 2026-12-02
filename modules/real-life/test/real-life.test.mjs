@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 
 import { wallTime, parseHm, formatHm, daysBetweenYmd, shiftYmd, inHourWindow, normHour, hoursBetween, routineDayYmd } from '../lib/clock.mjs'
 import { createRealLifeEngine, classifyFood, DREAM_POOL } from '../lib/engine.mjs'
+import { createOutboundQueue } from '../lib/outbound-queue.mjs'
 import mod from '../index.mjs'
 
 let checkDef = (def, id) => {
@@ -873,4 +874,169 @@ test('v1.2.1 (Issue #1): wake -> bathroom -> return never reloops into 24h sleep
   eng2.enterSleep({ kind: 'night', now: t2 + 30_000, reason: '手动哄睡' })
   const durH = (eng2.state.sleep.plannedWakeAt - (t2 + 30_000)) / 3_600_000
   assert.ok(durH >= 0.45 && durH <= 1.0, `expected short snooze <= 1h, got ${durH}h`)
+})
+
+test('v1.3.0 (Issue #2): outbound queue preserves rich segments, respects cap/drop mode, logs failures, dedupes voice fallback, and replays FIFO on wake', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rl-outq-'))
+  try {
+    // 1. 单元测试 createOutboundQueue：上限丢最旧记日志 + 持久化 + 语音回退去重 + 闭嘴跳过 + 失败记日志
+    const warns = []
+    const infos = []
+    const qFile = join(dir, 'outbound-queue.json')
+    let now = Date.parse('2026-12-01T16:00:00Z')
+    const q = createOutboundQueue({
+      file: qFile,
+      getMaxItems: () => 3,
+      nowFn: () => now,
+      log: { info: (m) => infos.push(m), warn: (m) => warns.push(m), debug() {} },
+    })
+
+    // 语音 + 2 秒后的同文案文字回退 → 去重只留语音一条
+    q.enqueue({
+      chatId: 'private:100',
+      message: [{ type: 'record', data: { file: 'base64://AAA' } }],
+      note: '[语音·edge] 晚上好呀给你分享一条消息',
+      reason: '睡眠中',
+    })
+    now += 1500
+    const dupRes = q.enqueue({
+      chatId: 'private:100',
+      message: [{ type: 'text', data: { text: '晚上好呀给你分享一条消息' } }],
+      note: '晚上好呀给你分享一条消息',
+      reason: '睡眠中',
+    })
+    assert.equal(dupRes.deduplicated, true)
+    assert.equal(q.count(), 1)
+
+    // 再塞 3 条（包含图文链接/表情段），触发上限=3 丢弃最旧 1 条并记录警告日志
+    const segImgLink = [
+      { type: 'text', data: { text: 'RSS 推送：https://example.com/a' } },
+      { type: 'image', data: { file: 'base64://IMG1' } },
+      { type: 'face', data: { id: '178' } },
+    ]
+    q.enqueue({ chatId: 'private:100', message: segImgLink, note: 'RSS分享', reason: '睡眠中' })
+    q.enqueue({ chatId: 'private:200', message: [{ type: 'text', data: { text: '闭嘴会话消息' } }], note: '闭嘴测试', reason: '睡眠中' })
+    q.enqueue({ chatId: 'private:100', message: [{ type: 'text', data: { text: '第三条：小黑盒分享' } }], note: '小黑盒', reason: '睡眠中' })
+    assert.equal(q.count(), 3)
+    assert.ok(warns.some((w) => /超出上限/.test(w)), 'expected warn log when dropping oldest item')
+
+    // 重载持久化队列：3 条完整恢复，原消息段完整保留
+    const qReloaded = createOutboundQueue({
+      file: qFile,
+      getMaxItems: () => 3,
+      nowFn: () => now,
+      log: { info: (m) => infos.push(m), warn: (m) => warns.push(m), debug() {} },
+    })
+    assert.equal(qReloaded.count(), 3)
+    assert.deepEqual(qReloaded.list()[0].message, segImgLink)
+
+    // 按序补发：第 1 条模拟抛错（记警告不阻断）、第 2 条因闭嘴跳过、第 3 条成功补发
+    const sentItems = []
+    let callIdx = 0
+    const fRes = await qReloaded.flush({
+      canSend: () => true,
+      isMuted: (cid) => cid === 'private:200',
+      delayMs: 0,
+      reason: '自然醒',
+      sendFn: async (item) => {
+        callIdx += 1
+        if (callIdx === 1) throw new Error('gateway timeout')
+        sentItems.push(item)
+        return { message_id: 'ok-1' }
+      },
+    })
+    assert.equal(fRes.failed, 1)
+    assert.equal(fRes.skippedMuted, 1)
+    assert.equal(fRes.sent, 1)
+    assert.equal(qReloaded.count(), 0)
+    assert.equal(sentItems[0].note, '小黑盒')
+    assert.ok(warns.some((w) => /延迟补发失败.*gateway timeout/.test(w)), 'expected failure warn log')
+
+    // 2. 端到端集成测试（index.mjs）：默认 queue 模式在睡眠拦截后入队，醒来后按原顺序补发；切 drop 模式则直接丢弃
+    const modDir = mkdtempSync(join(tmpdir(), 'rl-outmod-'))
+    try {
+      const events = new Map()
+      const routes = new Map()
+      const replayed = []
+      const modWarns = []
+      const settings = { ...mod.defaults, awayOutboundMode: 'queue', outboundQueueMax: 20 }
+      const mockApi = {
+        id: 'real-life',
+        dir: modDir,
+        dataDir: () => modDir,
+        config: () => ({ enabled: true, dryRun: false, ownerQQ: '123456', ownerName: '主人' }),
+        settings: () => settings,
+        saveSettings: (p) => Object.assign(settings, p),
+        isOwner: (uid) => String(uid) === '123456',
+        log: { info() {}, warn: (...a) => modWarns.push(a.join(' ')), error() {}, debug() {} },
+        context: () => () => {},
+        rule: () => () => {},
+        on: (ev, fn) => { events.set(ev, fn); return () => {} },
+        tool: () => () => {},
+        defineTool: (s) => s,
+        command: () => () => {},
+        route: (p, h) => { routes.set(p, h); return () => {} },
+        every: () => () => {},
+        later: () => () => {},
+        onDispose: () => () => {},
+        use: () => null,
+        sendSegments: async (chatId, segs, note) => {
+          // 验证补发走 send 钩子时处于 awake 不会被自己再次拦截
+          const checked = events.get('send')(segs, { chatId, note, force: false })
+          assert.deepEqual(checked, segs)
+          replayed.push({ chatId, segs, note })
+          return { message_id: `m-${replayed.length}` }
+        },
+        core: {
+          mutes: { muted: () => false },
+          hub: { turnSendersAllOwner: () => true, pushToSession: async () => {} },
+          http: { body: async (req) => req.body || {} },
+        },
+      }
+
+      const exported = mod.setup(mockApi)
+      exported.applyScenario('deep-sleep')
+      assert.equal(exported.snapshot().mode, 'asleep')
+
+      // 睡眠期间拦下 2 条不同形态的主动外发（图文链接 + 表情文本），均返回 null 且进入队列
+      const msg1 = [{ type: 'text', data: { text: '第一条：B站分享 https://b23.tv/demo' } }, { type: 'image', data: { file: 'base64://PIC' } }]
+      const msg2 = [{ type: 'face', data: { id: '66' } }, { type: 'text', data: { text: '第二条：目的引擎搭话' } }]
+      assert.equal(events.get('send')(msg1, { chatId: 'private:123456', note: 'B站分享', force: false }), null)
+      assert.equal(events.get('send')(msg2, { chatId: 'private:123456', note: '目的引擎', force: false }), null)
+      assert.equal(exported.outboundQueueCount(), 2)
+      assert.equal(exported.snapshot().outboundQueueCount, 2)
+
+      // 切换到 drop 模式：新拦下的消息直接丢弃，不增加队列长度
+      settings.awayOutboundMode = 'drop'
+      assert.equal(
+        events.get('send')([{ type: 'text', data: { text: '丢弃模式测试' } }], { chatId: 'private:123456', note: '测试丢弃', force: false }),
+        null
+      )
+      assert.equal(exported.outboundQueueCount(), 2)
+
+      // 叫醒结算：之前排队的 2 条按原顺序完整补发，保留所有消息段
+      const settleRes = await exported.settleNow({ outboundDelayMs: 0 })
+      assert.equal(settleRes.outboundFlushed, 2)
+      assert.equal(exported.outboundQueueCount(), 0)
+      assert.equal(replayed.length, 2)
+      assert.deepEqual(replayed[0].segs, msg1)
+      assert.match(replayed[0].note, /延迟补发.*B站分享/)
+      assert.deepEqual(replayed[1].segs, msg2)
+      assert.match(replayed[1].note, /延迟补发.*目的引擎/)
+
+      // 面板清理接口测试
+      settings.awayOutboundMode = 'queue'
+      exported.applyScenario('pee')
+      events.get('send')([{ type: 'text', data: { text: '待清空' } }], { chatId: 'private:123456', note: '清空测试', force: false })
+      assert.equal(exported.outboundQueueCount(), 1)
+      const clearRes = await routes.get('/outbound/clear')({ headers: {} })
+      assert.equal(clearRes.cleared, 1)
+      assert.equal(exported.outboundQueueCount(), 0)
+      assert.equal(modWarns.length, 0)
+    } finally {
+      rmSync(modDir, { recursive: true, force: true })
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

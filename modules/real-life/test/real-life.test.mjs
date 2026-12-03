@@ -1040,3 +1040,135 @@ test('v1.3.0 (Issue #2): outbound queue preserves rich segments, respects cap/dr
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('v1.4.0: independent energy toggle, configurable natural/chat drain rates, sub-module isolation, and no premature 9h sleep cue', async () => {
+  // 1. 单独关闭精力条（energyEnabled: false）但保留 05:00~14:00 定时睡眠：
+  //    聊天和经过数小时均不掉精力，即使把 energy 改成 5 也不提前困极入睡，且私聊/群聊不注入困倦提示；到 05:25 照常按作息表入睡！
+  let now = Date.parse('2026-12-03T17:00:00Z') // 2026-12-04 01:00 CST
+  const engNoEnergy = createRealLifeEngine({
+    getSettings: () => ({
+      sleepEnabled: true,
+      energyEnabled: false,
+      sleepAt: '05:00',
+      wakeAt: '14:00',
+      autonomyMode: 'free',
+      dietEnabled: true,
+      groupEnabled: true,
+    }),
+    nowFn: () => now,
+    rngFn: () => 0.4,
+  })
+  engNoEnergy.updateValues({ energy: 5, hunger: 20, bladder: 20, showeredToday: true, poopedToday: true }, now)
+  engNoEnergy.onIncomingMessage(
+    { kind: 'private', chatId: 'private:100', userId: '100', nickname: '主人', text: '聊会儿天' },
+    { isOwner: true, now }
+  )
+  assert.equal(engNoEnergy.state.energy, 5, 'chat must not drain energy when energyEnabled=false')
+
+  now += 2 * 3_600_000 // 03:00 CST（仍未到 05:00）
+  engNoEnergy.tick(now)
+  assert.equal(engNoEnergy.state.energy, 5, 'tick must not drain energy when energyEnabled=false')
+  assert.equal(engNoEnergy.state.mode, 'awake', 'must not trigger exhausted sleep when energyEnabled=false')
+  const ownerCtxOff = engNoEnergy.buildContext({ chat: { chatId: 'private:100', kind: 'private' }, isOwner: true, now })
+  assert.doesNotMatch(ownerCtxOff, /困得快睁不开眼|开始犯困|小睡/)
+  const groupCtxOff = engNoEnergy.buildContext({ chat: { chatId: 'group:200', kind: 'group' }, isOwner: false, now })
+  assert.doesNotMatch(groupCtxOff, /很困很累|精力/)
+
+  // 到 05:25 CST：虽然精力条关了，定时作息睡眠依然准点生效！
+  now = Date.parse('2026-12-03T21:25:00Z') // 2026-12-04 05:25 CST
+  engNoEnergy.state.lastTickAt = now - 30_000
+  engNoEnergy.tick(now)
+  assert.equal(engNoEnergy.state.mode, 'asleep', 'scheduled sleep must still work when energyEnabled=false')
+
+  // 2. 自定义自然消耗与私聊消耗速率（可设 0 完全不掉，也可自定义数值）
+  let tRate = Date.parse('2026-12-03T10:00:00Z') // 18:00 CST
+  const rateCfg = {
+    dietEnabled: true,
+    autoMeal: false,
+    hungerDrainPerHour: 0,
+    chatHungerCost: 0,
+    sleepEnabled: true,
+    energyEnabled: true,
+    energyDrainPerHour: 2.0,
+    chatEnergyCost: 0.5,
+    bathroomEnabled: true,
+    bladderRatePerHour: 0,
+  }
+  const engRate = createRealLifeEngine({ getSettings: () => rateCfg, nowFn: () => tRate })
+  engRate.updateValues({ hunger: 25, energy: 80, bladder: 30, showeredToday: true, poopedToday: true }, tRate)
+  engRate.onIncomingMessage(
+    { kind: 'private', chatId: 'private:100', userId: '100', nickname: '主人', text: '测试一条超长私聊消息看看会不会因为长度而额外扣饥饿度呢哈哈哈哈' },
+    { isOwner: true, now: tRate }
+  )
+  assert.equal(engRate.state.hunger, 25, 'chatHungerCost=0 should not increase hunger')
+  assert.equal(engRate.state.energy, 79.5, 'chatEnergyCost=0.5 should subtract 0.5 energy')
+  tRate += 2 * 3_600_000
+  engRate.tick(tRate)
+  assert.equal(engRate.state.hunger, 25, 'hungerDrainPerHour=0 should not increase hunger')
+  assert.equal(engRate.state.bladder, 30, 'bladderRatePerHour=0 should not increase bladder')
+  assert.ok(Math.abs(engRate.state.energy - 75.5) < 0.2, `expected ~75.5 energy after 2h at 2.0/h, got ${engRate.state.energy}`)
+
+  // 3. 开启精力条 + 全自动模式，凌晨 01:40（离 05:00 入睡 > 2h）精力掉到 15：只建议 nap 小睡 35 分钟，绝不诱导调用 sleep 睡整觉！
+  const t0140 = Date.parse('2026-12-03T17:40:00Z') // 2026-12-04 01:40 CST
+  const engNapCue = createRealLifeEngine({
+    getSettings: () => ({ sleepEnabled: true, energyEnabled: true, sleepAt: '05:00', wakeAt: '14:00', autonomyMode: 'free' }),
+    nowFn: () => t0140,
+  })
+  engNapCue.updateValues({ energy: 15 }, t0140)
+  const cueFar = engNapCue.buildContext({ chat: { chatId: 'private:100', kind: 'private' }, isOwner: true, now: t0140 })
+  assert.match(cueFar, /activity="nap"/)
+  assert.match(cueFar, /不要直接调用 sleep/)
+
+  // 4. 模块层规则/状态工具/常规工具完整隔离：关闭 diet/bathroom/shower/period/energy 时，规则与状态工具同步隐藏对应内容
+  const dir = mkdtempSync(join(tmpdir(), 'rl-iso-'))
+  try {
+    let ruleFn = null
+    let toolBuilder = null
+    const settings = {
+      ...mod.defaults,
+      dietEnabled: false,
+      bathroomEnabled: false,
+      showerEnabled: false,
+      periodEnabled: false,
+      sleepEnabled: true,
+      energyEnabled: false,
+    }
+    const mockApi = {
+      id: 'real-life',
+      dir,
+      dataDir: () => dir,
+      config: () => ({ enabled: true, dryRun: false, ownerQQ: '123456', ownerName: '主人' }),
+      settings: () => settings,
+      saveSettings: (p) => Object.assign(settings, p),
+      isOwner: (uid) => String(uid) === '123456',
+      log: { info() {}, warn() {}, error() {}, debug() {} },
+      context: () => () => {},
+      rule: (fn) => { ruleFn = fn; return () => {} },
+      on: () => () => {},
+      tool: (b) => { toolBuilder = b; return () => {} },
+      defineTool: (s) => s,
+      command: () => () => {},
+      route: () => () => {},
+      every: () => () => {},
+      later: () => () => {},
+      onDispose: () => () => {},
+      use: () => null,
+      core: {
+        mutes: { muted: () => false },
+        hub: { turnSendersAllOwner: () => true, pushToSession: async () => {} },
+      },
+    }
+    mod.setup(mockApi)
+    const rulesText = (Array.isArray(ruleFn('private')) ? ruleFn('private') : [ruleFn('private')]).join('\n')
+    assert.match(rulesText, /按作息睡眠与做梦/)
+    assert.doesNotMatch(rulesText, /三餐饥饿|生理周期|去洗手间|洗澡吹头发/)
+
+    const tools = toolBuilder({ chat: { chatId: 'private:123456', kind: 'private' }, level: 'full', sessionId: 's1' })
+    const statusRes = await tools.find((t) => t.name === 'real_life_status').execute({})
+    assert.doesNotMatch(statusRes.message, /饥饿与配额|精力 |尿意\/膀胱|生理周期：/)
+    const eatBlocked = await tools.find((t) => t.name === 'real_life_routine').execute({ action: 'go', activity: 'eat' })
+    assert.equal(eatBlocked.ok, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

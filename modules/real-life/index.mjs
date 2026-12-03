@@ -67,7 +67,7 @@ const MODULE_DESC =
 export default {
   id: 'real-life',
   name: '生理模块',
-  version: '1.3.0',
+  version: '1.4.0',
   api: 1,
   description: MODULE_DESC,
   flag: 'enabled',
@@ -510,30 +510,86 @@ export default {
       return engine.buildContext({ chat, isOwner })
     })
 
-    // 2. 行为与隐私规则
+    // 2. 行为与隐私规则（按已开启的子模块动态拼装，关闭某项数值后不再向模型提及）
     api.rule((kind) => {
-      if (!api.settings().enabled) return ''
+      const st = api.settings()
+      if (!st.enabled) return ''
+      const dietOn = st.dietEnabled !== false
+      const sleepOn = st.sleepEnabled !== false
+      const energyOn = sleepOn && st.energyEnabled !== false
+      const bathOn = st.bathroomEnabled !== false
+      const showerOn = st.showerEnabled !== false
+      const periodOn = st.periodEnabled !== false && st.periodSeverity !== 'off'
+      if (!dietOn && !sleepOn && !bathOn && !showerOn && !periodOn) return ''
+
       if (kind === 'social') {
-        if (!api.settings().groupEnabled) return ''
-        return '你在群聊中也拥有真实的日常作息与身体体感（如饥饿、嘴馋、困倦、刚睡醒迷糊等），请自然融入群聊语气，不要机械报分数；严格保护个人隐私，绝不在群聊提及生理期、痛经、上厕所或洗澡等私密细节。'
+        if (!st.groupEnabled) return ''
+        const grpParts = []
+        if (dietOn) grpParts.push('饥饿、嘴馋')
+        if (energyOn) grpParts.push('困倦')
+        if (sleepOn) grpParts.push('刚睡醒迷糊')
+        if (!grpParts.length && !periodOn) return ''
+        return `你在群聊中也拥有真实的日常作息与身体体感${grpParts.length ? `（如${grpParts.join('、')}等）` : ''}，请自然融入群聊语气，不要机械报分数；严格保护个人隐私，绝不在群聊提及生理期、痛经、上厕所或洗澡等私密细节。`
       }
-      const autonomy = normalizeAutonomyMode(api.settings().autonomyMode)
-      const routineRules =
-        autonomy === 'free'
-          ? [
-              '当前处于全自动自主模式：你可以完全按自己的节奏和身体体感决定吃饭、找零食/夜宵加餐、去洗手间、洗澡和睡觉，不需要向主人请示或等主人同意。想去做某件事时，直接自然地跟主人打声招呼（如「我先去趟洗手间马上回」「饿了自己去弄点吃的」「先去洗个澡啦」「困了先睡啦晚安」）并直接调用 real_life_routine(action="go") 执行即可。',
-              '只有在主人明确开口挽留或下令禁止（如「先别睡陪我一会儿」「不准去上厕所，憋着！」「先别吃东西」）时，才调用 real_life_routine(action="forbid") 锁定状态并乖乖听话；主人解除禁令时再调用 action="allow" 或 "go"。',
-            ]
-          : [
-              '正在跟主人聊天时，未经主人同意你绝不能擅自离开去上厕所、洗澡或睡觉；如果急着想去或饿了，先在对话里自然请示主人，只有当主人明确同意/催你去（如「去吧」「快去上厕所」「去吃饭吧」）时，才调用 real_life_routine(action="go") 执行。',
-              '当主人下令不许你做某事（如「不准去上厕所，憋着！」「不许偷吃东西」「先别洗澡」「别睡陪我聊」）时，必须调用 real_life_routine(action="forbid") 锁定状态并乖乖听话，绝不能嘴上答应背地偷跑！主人解除禁令时再调用 action="allow" 或 "go"。',
-            ]
-      return [
-        '你拥有真实的日常身体体感（三餐饥饿与嘴馋、困倦睡眠、去洗手间、洗澡吹头发、以及生理周期的腹痛怕冷与情绪起伏）。把体感自然融入语气，不要机械播报分数。',
-        '当主人问起你现在饿不饿、今天吃过什么、困不困、洗没洗澡、想去厕所吗、生理期第几天/还有多久来、昨晚做没做梦等自身状态时，先调用 real_life_status 查看真实记录再回答，不要瞎编。',
-        '当主人在聊天中投喂你食物/饮品（比如请你喝奶茶、喂蛋糕、递红糖水、给冰饮），或照顾安抚你的不适（如贴暖宝宝、揉肚子抱抱、给止痛药）时，先调用 real_life_interact 更新身体状态再回复。',
-        ...routineRules,
+
+      const sensParts = []
+      const askParts = []
+      const actParts = []
+      if (dietOn) {
+        sensParts.push('三餐饥饿与嘴馋')
+        askParts.push('饿不饿、今天吃过什么')
+        actParts.push('吃饭/加餐')
+      }
+      if (sleepOn) {
+        sensParts.push(energyOn ? '困倦睡眠与做梦' : '按作息睡眠与做梦')
+        askParts.push(energyOn ? '困不困、昨晚做没做梦' : '睡没睡、昨晚做没做梦')
+        actParts.push('睡觉')
+      }
+      if (bathOn) {
+        sensParts.push('去洗手间')
+        askParts.push('想去厕所吗')
+        actParts.push('去洗手间')
+      }
+      if (showerOn) {
+        sensParts.push('洗澡吹头发')
+        askParts.push('洗没洗澡')
+        actParts.push('洗澡')
+      }
+      if (periodOn) {
+        sensParts.push('生理周期的腹痛怕冷与情绪起伏')
+        askParts.push('生理期第几天/还有多久来')
+      }
+
+      const rules = [
+        `你拥有真实的日常身体体感（${sensParts.join('、')}）。把体感自然融入语气，不要机械播报分数。`,
+        `当主人问起你现在${askParts.join('、')}等自身状态时，先调用 real_life_status 查看真实记录再回答，不要瞎编。`,
       ]
+      if (dietOn || periodOn) {
+        const interactHints = []
+        if (dietOn) interactHints.push('投喂你食物/饮品（比如请你喝奶茶、喂蛋糕、递红糖水、给冰饮）')
+        if (periodOn) interactHints.push('照顾安抚你的不适（如贴暖宝宝、揉肚子抱抱、给止痛药）')
+        rules.push(`当主人在聊天中${interactHints.join('，或')}时，先调用 real_life_interact 更新身体状态再回复。`)
+      }
+      if (actParts.length) {
+        const actText = actParts.join('、')
+        const autonomy = normalizeAutonomyMode(st.autonomyMode)
+        if (autonomy === 'free') {
+          rules.push(
+            `当前处于全自动自主模式：你可以完全按自己的节奏和身体体感决定${actText}，不需要向主人请示或等主人同意。想去做某件事时，直接自然地跟主人打声招呼并直接调用 real_life_routine(action="go") 执行即可。`
+          )
+          rules.push(
+            '只有在主人明确开口挽留或下令禁止（如「先别睡陪我一会儿」「不准去上厕所，憋着！」「先别吃东西」）时，才调用 real_life_routine(action="forbid") 锁定状态并乖乖听话；主人解除禁令时再调用 action="allow" 或 "go"。'
+          )
+        } else {
+          rules.push(
+            `正在跟主人聊天时，未经主人同意你绝不能擅自离开去${actText}；如果急着想去，先在对话里自然请示主人，只有当主人明确同意/催你去时，才调用 real_life_routine(action="go") 执行。`
+          )
+          rules.push(
+            '当主人下令不许你做某事（如「不准去上厕所，憋着！」「不许偷吃东西」「先别洗澡」「别睡陪我聊」）时，必须调用 real_life_routine(action="forbid") 锁定状态并乖乖听话，绝不能嘴上答应背地偷跑！主人解除禁令时再调用 action="allow" 或 "go"。'
+          )
+        }
+      }
+      return rules
     })
 
     // 3. 消息接管：暂离攒消息 & 睡眠阶段概率唤醒
@@ -637,45 +693,61 @@ export default {
               return { ok: false, message: '仅限主人私聊查询详细隐私状态' }
             }
             const s = engine.snapshot()
-            const mealsDone = ['breakfast', 'lunch', 'dinner']
-              .filter((k) => s.mealsToday?.[k])
-              .map((k) => `${k === 'breakfast' ? '第一餐' : k === 'lunch' ? '第二餐' : '第三餐'}吃了${s.mealsToday[k]}`)
-            const recentFeed = (s.events || [])
-              .filter((e) => e.tag === '投喂' || e.tag === '进食' || e.tag === '照顾' || e.tag === '自主加餐')
-              .slice(0, 4)
-              .map((e) => e.text)
-            const cyc = s.cycle
-            const cycInfo = cyc.enabled
-              ? `处于周期第 ${cyc.dayOfCycle}/${cyc.cycleLength} 天（${cyc.phaseName}），身体不适度 ${cyc.discomfort}/100，距离下次经期约 ${cyc.nextPeriodDays} 天` +
-                (cyc.activeBuffs.length ? `，生效照顾：${cyc.activeBuffs.map((b) => b.label).join('、')}` : '') +
-                (cyc.coldPenalty ? `，刚才碰了冰凉的${cyc.coldPenalty.item}正肚子疼` : '')
-              : '生理周期未开启'
-            let dreamInfo = '最近没记住什么梦'
-            if (s.dreams?.length) {
-              const latest = s.dreams[0]
-              const todayYmd = String(s.wallClock || '').slice(0, 10)
-              const gapDays = daysBetweenYmd(latest.ymd, todayYmd)
-              const whenLabel = gapDays <= 0 ? '今天' : gapDays === 1 ? '昨天' : `${gapDays} 天前`
-              dreamInfo =
-                gapDays > 1
-                  ? `最近一次记住的梦是 ${whenLabel}（${latest.ymd}）：${latest.summary}（最近这一次睡觉没有记住新梦，不要把旧梦当成刚做的梦）`
-                  : `最近一次梦境（${whenLabel} · ${latest.ymd}）：${latest.summary}`
-            }
             const modeLabel = s.autonomyMode === 'free' ? '全自动自主' : s.autonomyMode === 'passive' ? '被动听令' : '日常自主'
+            const outLines = [
+              `当前时间：${s.wallClock}（模式：${modeLabel}${s.sleepEnabled ? `，作息睡眠 ${s.sleepSchedule.sleepAt}~${s.sleepSchedule.wakeAt}` : ''}）`,
+            ]
+            if (s.dietEnabled) {
+              const mealsDone = ['breakfast', 'lunch', 'dinner']
+                .filter((k) => s.mealsToday?.[k])
+                .map((k) => `${k === 'breakfast' ? '第一餐' : k === 'lunch' ? '第二餐' : '第三餐'}吃了${s.mealsToday[k]}`)
+              outLines.push(
+                `饥饿与配额：${s.hungerLabel}（饥饿 ${s.hunger}/100），今日自理正餐配额已用 ${s.mealQuota.used}/${s.mealQuota.max} 顿${s.mealQuota.snacks ? `（另加餐 ${s.mealQuota.snacks} 次）` : ''}${s.cravings.length ? `，嘴馋：${s.cravings.join('、')}` : ''}；本周期吃过：${mealsDone.length ? mealsDone.join('，') : '暂未吃正餐'}`
+              )
+            }
+            const vitals = []
+            if (s.energyEnabled) vitals.push(`精力 ${s.energy}/100`)
+            if (s.bathroomEnabled) vitals.push(`尿意/膀胱 ${s.bladder}/100`)
+            if (s.showerEnabled) vitals.push(`本周期洗澡：${s.showeredToday ? '已洗完' : `还没洗（计划 ${s.showerSchedule} 左右）`}`)
+            if (vitals.length) outLines.push(`状态与洗漱：${vitals.join('，')}`)
+
             const lockInfo = s.activeLocks?.length
               ? `生效禁令：${s.activeLocks.map((l) => l.label + (l.remainMin ? `(剩${l.remainMin}m)` : '')).join('、')}`
               : '生效禁令：无'
+            outLines.push(lockInfo)
+
+            const cyc = s.cycle
+            if (cyc.enabled) {
+              const cycInfo =
+                `处于周期第 ${cyc.dayOfCycle}/${cyc.cycleLength} 天（${cyc.phaseName}），身体不适度 ${cyc.discomfort}/100，距离下次经期约 ${cyc.nextPeriodDays} 天` +
+                (cyc.activeBuffs.length ? `，生效照顾：${cyc.activeBuffs.map((b) => b.label).join('、')}` : '') +
+                (cyc.coldPenalty ? `，刚才碰了冰凉的${cyc.coldPenalty.item}正肚子疼` : '')
+              outLines.push(`生理周期：${cycInfo}`)
+            }
+            if (s.dietEnabled || cyc.enabled) {
+              const recentFeed = (s.events || [])
+                .filter((e) => e.tag === '投喂' || e.tag === '进食' || e.tag === '照顾' || e.tag === '自主加餐')
+                .slice(0, 4)
+                .map((e) => e.text)
+              outLines.push(`近期饮食与照顾记录：${recentFeed.length ? recentFeed.join('；') : '暂无'}`)
+            }
+            if (s.sleepEnabled) {
+              let dreamInfo = '最近没记住什么梦'
+              if (s.dreams?.length) {
+                const latest = s.dreams[0]
+                const todayYmd = String(s.wallClock || '').slice(0, 10)
+                const gapDays = daysBetweenYmd(latest.ymd, todayYmd)
+                const whenLabel = gapDays <= 0 ? '今天' : gapDays === 1 ? '昨天' : `${gapDays} 天前`
+                dreamInfo =
+                  gapDays > 1
+                    ? `最近一次记住的梦是 ${whenLabel}（${latest.ymd}）：${latest.summary}（最近这一次睡觉没有记住新梦，不要把旧梦当成刚做的梦）`
+                    : `最近一次梦境（${whenLabel} · ${latest.ymd}）：${latest.summary}`
+              }
+              outLines.push(dreamInfo)
+            }
             return {
               ok: true,
-              message: [
-                `当前时间：${s.wallClock}（模式：${modeLabel}，作息睡眠 ${s.sleepSchedule.sleepAt}~${s.sleepSchedule.wakeAt}）`,
-                `饥饿与配额：${s.hungerLabel}（饥饿 ${s.hunger}/100），今日自理正餐配额已用 ${s.mealQuota.used}/${s.mealQuota.max} 顿${s.mealQuota.snacks ? `（另加餐 ${s.mealQuota.snacks} 次）` : ''}${s.cravings.length ? `，嘴馋：${s.cravings.join('、')}` : ''}；本周期吃过：${mealsDone.length ? mealsDone.join('，') : '暂未吃正餐'}`,
-                `精力与洗漱：精力 ${s.energy}/100，尿意/膀胱 ${s.bladder}/100，本周期洗澡：${s.showeredToday ? '已洗完' : `还没洗（计划 ${s.showerSchedule} 左右）`}`,
-                lockInfo,
-                `生理周期：${cycInfo}`,
-                `近期饮食与照顾记录：${recentFeed.length ? recentFeed.join('；') : '暂无'}`,
-                dreamInfo,
-              ].join('\n'),
+              message: outLines.join('\n'),
             }
           },
         }),
@@ -751,7 +823,9 @@ export default {
               if (!r.ok) return r
               return { ok: true, message: `已解除「${r.label}」，恢复正常自理许可。` }
             }
+            const st = api.settings()
             if (activity === 'snack') {
+              if (!st.dietEnabled) return { ok: false, message: '饮食与饥饿功能当前已关闭' }
               const r = engine.eatSnack({ reason: isFree ? '全自动模式自主加餐' : '自己找点零食/夜宵' })
               return {
                 ok: true,
@@ -759,9 +833,10 @@ export default {
               }
             }
             if (activity === 'eat') {
+              if (!st.dietEnabled) return { ok: false, message: '饮食与饥饿功能当前已关闭' }
               const r = engine.eatQuotaMeal({
                 reason: isFree ? '全自动模式自主用餐' : '主人批准去吃饭',
-                allowSnackFallback: isFree || Boolean(api.settings().autoSnack),
+                allowSnackFallback: isFree || Boolean(st.autoSnack),
               })
               if (!r.ok && r.quotaExhausted) {
                 return {
@@ -781,17 +856,21 @@ export default {
               }
             }
             if (activity === 'shower') {
+              if (!st.showerEnabled) return { ok: false, message: '洗澡暂离功能当前已关闭' }
               engine.schedulePendingAway({ kind: 'shower', durationMin: 14, nextHairMin: 7, approved: true })
               return { ok: true, message: '已安排回完这句就去洗澡+吹头发（约 21 分钟），跟主人打声招呼吧。' }
             }
             if (activity === 'poop') {
+              if (!st.bathroomEnabled) return { ok: false, message: '上厕所暂离功能当前已关闭' }
               engine.schedulePendingAway({ kind: 'poop', durationMin: 8, approved: true })
               return { ok: true, message: '已安排回完这句去趟洗手间大号（约 8 分钟）。' }
             }
             if (activity === 'pee' || activity === 'bathroom') {
+              if (!st.bathroomEnabled) return { ok: false, message: '上厕所暂离功能当前已关闭' }
               engine.schedulePendingAway({ kind: 'pee', durationMin: 3, approved: true })
               return { ok: true, message: '已安排回完这句去趟洗手间（约 3 分钟）。' }
             }
+            if (!st.sleepEnabled) return { ok: false, message: '睡眠作息功能当前已关闭' }
             const isNap = activity === 'nap'
             engine.schedulePendingSleep({ kind: isNap ? 'nap' : 'night', approved: true })
             return { ok: true, message: `已安排说完道别后进入${isNap ? '小睡' : '睡眠'}，跟主人道声晚安/待会见吧。` }
@@ -829,14 +908,26 @@ export default {
         const outCount = outboundQueue.count()
         const outStr = outCount ? `\n📦 暂存待补发外发：${outCount} 条（策略：${s.awayOutboundMode === 'drop' ? '直接丢弃' : '排队后补发'}）` : ''
         const buffs = s.cycle.activeBuffs.length ? ` | 照顾生效：${s.cycle.activeBuffs.map((b) => `${b.label}(${b.remainMin}m)`).join('、')}` : ''
-        return [
+        const lines = [
           `【真人状态 | ${s.wallClock}】`,
           `${modeStr}（${autoBadge}）${lockStr}${outStr}`,
-          `🍚 饥饿：${s.hunger}/100（${s.hungerLabel}）| 正餐配额：${s.mealQuota.used}/${s.mealQuota.max} 顿${s.mealQuota.snacks ? `（加餐 ${s.mealQuota.snacks} 次）` : ''}${s.cravings.length ? ` | 馋：${s.cravings.join('、')}` : ''}`,
-          `⚡ 精力：${s.energy}/100 | 睡眠：${s.sleepSchedule.sleepAt}~${s.sleepSchedule.wakeAt} | 💧 膀胱：${s.bladder}/100 | 🚿 洗澡：${s.showeredToday ? '已洗' : `未洗(计划 ${s.showerSchedule})`}`,
-          `🌸 生理周期：${s.cycle.enabled ? `第 ${s.cycle.dayOfCycle}/${s.cycle.cycleLength} 天 | ${s.cycle.phaseName} | 不适度 ${s.cycle.discomfort}/100${buffs}` : '已关闭'}`,
-          `❤️ 投喂照顾亲密累计：${s.affection}`,
-        ].join('\n')
+        ]
+        if (s.dietEnabled) {
+          lines.push(
+            `🍚 饥饿：${s.hunger}/100（${s.hungerLabel}）| 正餐配额：${s.mealQuota.used}/${s.mealQuota.max} 顿${s.mealQuota.snacks ? `（加餐 ${s.mealQuota.snacks} 次）` : ''}${s.cravings.length ? ` | 馋：${s.cravings.join('、')}` : ''}`
+          )
+        }
+        const midParts = []
+        if (s.energyEnabled) midParts.push(`⚡ 精力：${s.energy}/100`)
+        if (s.sleepEnabled) midParts.push(`🌙 睡眠：${s.sleepSchedule.sleepAt}~${s.sleepSchedule.wakeAt}${s.energyEnabled ? '' : '(精力条已关)'}`)
+        if (s.bathroomEnabled) midParts.push(`💧 膀胱：${s.bladder}/100`)
+        if (s.showerEnabled) midParts.push(`🚿 洗澡：${s.showeredToday ? '已洗' : `未洗(计划 ${s.showerSchedule})`}`)
+        if (midParts.length) lines.push(midParts.join(' | '))
+        if (s.cycle.enabled) {
+          lines.push(`🌸 生理周期：第 ${s.cycle.dayOfCycle}/${s.cycle.cycleLength} 天 | ${s.cycle.phaseName} | 不适度 ${s.cycle.discomfort}/100${buffs}`)
+        }
+        lines.push(`❤️ 投喂照顾亲密累计：${s.affection}`)
+        return lines.join('\n')
       },
     })
 

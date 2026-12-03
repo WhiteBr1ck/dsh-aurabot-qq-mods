@@ -17,16 +17,21 @@ const DEFAULT_CFG = {
   dietEnabled: true,
   mealTimes: '08:00, 12:15, 18:30',
   dailyMealQuota: 3,
+  hungerDrainPerHour: 8.2,
   chatHungerCost: 1.8,
   autoMeal: true,
   autoSnack: false,
   hungerNudge: true,
   sleepEnabled: true,
+  energyEnabled: true,
+  energyDrainPerHour: 4.4,
+  chatEnergyCost: 0.2,
   sleepAt: '23:30',
   wakeAt: '07:45',
   napEnabled: true,
   aiDream: true,
   bathroomEnabled: true,
+  bladderRatePerHour: 19.5,
   showerEnabled: true,
   showerAt: '21:30',
   periodEnabled: true,
@@ -459,27 +464,47 @@ return function RealLifePanel({ settings = {}, draftSettings, setSettings, save,
               )
             )
           : null,
-        h(Bar, {
-          label: `🍚 饱食度（${snap.hungerLabel}）`,
-          rightText: `饱食 ${snap.satiety}% · 饥饿 ${snap.hunger}/100 · 今日正餐配额 ${mealQuota.used}/${mealQuota.max} 顿 · 饭点 ${snap.mealsSchedule.breakfast}/${snap.mealsSchedule.lunch}/${snap.mealsSchedule.dinner}`,
-          percent: snap.satiety,
-          tone: snap.hunger >= 75 ? 'danger' : snap.hunger >= 55 ? 'warn' : 'ok',
-        }),
-        snap.cravings?.length
+        snap.dietEnabled !== false
+          ? h(Bar, {
+              label: `🍚 饱食度（${snap.hungerLabel}）`,
+              rightText: `饱食 ${snap.satiety}% | 饥饿 ${snap.hunger}/100 | 今日正餐配额 ${mealQuota.used}/${mealQuota.max} 顿 | 饭点 ${snap.mealsSchedule.breakfast}/${snap.mealsSchedule.lunch}/${snap.mealsSchedule.dinner}`,
+              percent: snap.satiety,
+              tone: snap.hunger >= 75 ? 'danger' : snap.hunger >= 55 ? 'warn' : 'ok',
+            })
+          : h('div', { className: 'ab-small ab-muted', style: { marginBottom: 8 } }, '🍚 饮食与饥饿已关闭（可在「🍚 饮食与洗漱」分类中开启）'),
+        snap.dietEnabled !== false && snap.cravings?.length
           ? h('div', { className: 'ab-small ab-muted', style: { marginTop: -4, marginBottom: 8 } }, '😋 此刻嘴馋：' + snap.cravings.join('、'))
           : null,
-        h(Bar, {
-          label: '⚡ 精力值',
-          rightText: `${snap.energy}/100` + (snap.sleep ? ` · 预计 ${snap.sleep.plannedWakeHm} 起床` : ''),
-          percent: snap.energy,
-          tone: snap.energy <= 22 ? 'danger' : snap.energy <= 40 ? 'warn' : 'blue',
-        }),
-        h(Bar, {
-          label: '💧 水分与膀胱充盈',
-          rightText: `${snap.bladder}/100（≥82 会去洗手间） · 今日洗澡：${snap.showeredToday ? '已洗完' : '计划 ' + snap.showerSchedule}`,
-          percent: snap.bladder,
-          tone: snap.bladder >= 80 ? 'warn' : 'blue',
-        }),
+        snap.energyEnabled !== false
+          ? h(Bar, {
+              label: '⚡ 精力值',
+              rightText: `${snap.energy}/100` + (snap.sleep ? ` | 预计 ${snap.sleep.plannedWakeHm} 起床` : ''),
+              percent: snap.energy,
+              tone: snap.energy <= 22 ? 'danger' : snap.energy <= 40 ? 'warn' : 'blue',
+            })
+          : h(
+              'div',
+              { className: 'ab-small ab-muted', style: { marginBottom: 8 } },
+              snap.sleepEnabled !== false
+                ? `🌙 定时作息睡眠：${snap.sleepSchedule?.sleepAt || '23:30'}~${snap.sleepSchedule?.wakeAt || '07:45'}（精力条已关闭，仅按作息表入睡）`
+                : '🌙 睡眠与精力系统已关闭（可在「🌙 睡眠与做梦」分类中开启）'
+            ),
+        snap.bathroomEnabled !== false
+          ? h(Bar, {
+              label: '💧 水分与膀胱充盈',
+              rightText:
+                `${snap.bladder}/100（≥82 会去洗手间）` +
+                (snap.showerEnabled !== false ? ` | 今日洗澡：${snap.showeredToday ? '已洗完' : '计划 ' + snap.showerSchedule}` : ''),
+              percent: snap.bladder,
+              tone: snap.bladder >= 80 ? 'warn' : 'blue',
+            })
+          : h(
+              'div',
+              { className: 'ab-small ab-muted', style: { marginBottom: 8 } },
+              snap.showerEnabled !== false
+                ? `🚿 今日洗澡：${snap.showeredToday ? '已洗完' : '计划 ' + snap.showerSchedule}（上厕所系统已关闭）`
+                : '💧 如厕与洗澡暂离已关闭（可在「🍚 饮食与洗漱」分类中开启）'
+            ),
         cyc.enabled
           ? h(
               'div',
@@ -766,8 +791,24 @@ return function RealLifePanel({ settings = {}, draftSettings, setSettings, save,
         h(
           Row,
           {
+            label: '每小时自然饥饿增长',
+            hint: '默认清醒时每小时饥饿 +8.2（睡着时按约 18% 慢速增长）。设为 0 则不随时间自动变饿',
+          },
+          h(CfgNum, {
+            value: curCfg.hungerDrainPerHour,
+            fallback: 8.2,
+            min: 0,
+            max: 20,
+            step: 0.2,
+            unit: '/h',
+            onChange: (v) => putCfg({ hungerDrainPerHour: v }),
+          })
+        ),
+        h(
+          Row,
+          {
             label: '每轮私聊消耗饱食度',
-            hint: '默认每聊一句饥饿 +1.8（长消息略增）。聊得越多饿得越快',
+            hint: '默认每聊一句饥饿 +1.8（长消息略增）。设为 0 则聊天不扣饱食度',
           },
           h(CfgNum, {
             value: curCfg.chatHungerCost,
@@ -816,10 +857,28 @@ return function RealLifePanel({ settings = {}, draftSettings, setSettings, save,
           Row,
           {
             label: '启用上厕所暂离',
-            hint: '闲时自己去；正在聊天时先忍着，经过主人同意才去',
+            hint: '关闭后隐藏膀胱条、不再攒尿意或因上厕所暂离；开启时闲时自己去、聊时按自主模式处理',
           },
           h(Switch, { on: !!curCfg.bathroomEnabled, onChange: (v) => putCfg({ bathroomEnabled: v }) })
         ),
+        curCfg.bathroomEnabled
+          ? h(
+              Row,
+              {
+                label: '每小时自然膀胱充盈',
+                hint: '默认清醒时每小时 +19.5（≥82 会去洗手间）；设为 0 则只在投喂喝水时增长',
+              },
+              h(CfgNum, {
+                value: curCfg.bladderRatePerHour,
+                fallback: 19.5,
+                min: 0,
+                max: 40,
+                step: 0.5,
+                unit: '/h',
+                onChange: (v) => putCfg({ bladderRatePerHour: v }),
+              })
+            )
+          : null,
         h(
           Row,
           {
@@ -886,8 +945,52 @@ return function RealLifePanel({ settings = {}, draftSettings, setSettings, save,
       h(
         Row,
         {
+          label: '启用精力条与困倦消耗系统',
+          hint: '关闭后彻底隐藏精力条、不再扣精力，也绝不会因聊太嗨把精力耗光而提前去睡；仍完整保留按上方入睡/起床时间表睡觉、做梦与概率叫醒',
+        },
+        h(Switch, { on: curCfg.energyEnabled !== false, onChange: (v) => putCfg({ energyEnabled: v }) })
+      ),
+      curCfg.energyEnabled !== false
+        ? h(
+            Row,
+            {
+              label: '每小时自然精力消耗',
+              hint: '默认清醒时每小时精力 -4.4（经期略增）。设为 0 则不随时间自然掉精力',
+            },
+            h(CfgNum, {
+              value: curCfg.energyDrainPerHour,
+              fallback: 4.4,
+              min: 0,
+              max: 15,
+              step: 0.2,
+              unit: '/h',
+              onChange: (v) => putCfg({ energyDrainPerHour: v }),
+            })
+          )
+        : null,
+      curCfg.energyEnabled !== false
+        ? h(
+            Row,
+            {
+              label: '每轮私聊消耗精力',
+              hint: '默认每聊一句精力 -0.2。设为 0 则聊天完全不扣精力，聊再久也不会提前聊晕',
+            },
+            h(CfgNum, {
+              value: curCfg.chatEnergyCost,
+              fallback: 0.2,
+              min: 0,
+              max: 10,
+              step: 0.1,
+              unit: '',
+              onChange: (v) => putCfg({ chatEnergyCost: v }),
+            })
+          )
+        : null,
+      h(
+        Row,
+        {
           label: '允许清醒中段犯困小睡',
-          hint: `自动跟随起床后约 5.5 小时（当前预计 ${snap?.napSchedule || '起床后 5.5 小时'}）精力偏低时小睡约 35 分钟`,
+          hint: `自动跟随起床后约 5.5 小时（当前预计 ${snap?.napSchedule || '起床后 5.5 小时'}）精力偏低时小睡约 35 分钟（需开启精力条）`,
         },
         h(Switch, { on: !!curCfg.napEnabled, onChange: (v) => putCfg({ napEnabled: v }) })
       ),
@@ -1036,26 +1139,34 @@ return function RealLifePanel({ settings = {}, draftSettings, setSettings, save,
               ? h('span', { className: 'ab-badge' }, '🔒 不适度已手动指定')
               : null,
         },
-        h(
-          Row,
-          { label: `🍚 饥饿度（饱食 ${100 - vHunger}%）`, hint: '0 = 刚吃撑，100 = 饿扁了（≥78 明显喊饿）' },
-          h(NumControl, { value: vHunger, min: 0, max: 100, onChange: (v) => patchField('hunger', v) })
-        ),
-        h(
-          Row,
-          { label: '⚡ 精力值', hint: '100 = 精神百倍，≤20 困得睁不开眼，≤8 会直接困极入睡' },
-          h(NumControl, { value: vEnergy, min: 0, max: 100, onChange: (v) => patchField('energy', v) })
-        ),
-        h(
-          Row,
-          { label: '💧 膀胱充盈度（尿意）', hint: '0 = 刚上完厕所，≥82 会触发去洗手间暂离' },
-          h(NumControl, { value: vBladder, min: 0, max: 100, onChange: (v) => patchField('bladder', v) })
-        ),
-        h(
-          Row,
-          { label: `🍱 今日已吃正餐配额（上限 ${mealQuota.max} 顿）`, hint: '归零后闲时可重新吃正餐；拉满后手头没吃的只能找主人讨食' },
-          h(NumControl, { value: vMealsUsed, min: 0, max: Math.max(5, mealQuota.max), onChange: (v) => patchField('mealsUsed', v), suffix: '顿' })
-        ),
+        snap.dietEnabled !== false
+          ? h(
+              Row,
+              { label: `🍚 饥饿度（饱食 ${100 - vHunger}%）`, hint: '0 = 刚吃撑，100 = 饿扁了（≥78 明显喊饿）' },
+              h(NumControl, { value: vHunger, min: 0, max: 100, onChange: (v) => patchField('hunger', v) })
+            )
+          : null,
+        snap.energyEnabled !== false
+          ? h(
+              Row,
+              { label: '⚡ 精力值', hint: '100 = 精神百倍，≤20 犯困（非睡眠时段仅建议小睡），≤8 会困极补觉' },
+              h(NumControl, { value: vEnergy, min: 0, max: 100, onChange: (v) => patchField('energy', v) })
+            )
+          : null,
+        snap.bathroomEnabled !== false
+          ? h(
+              Row,
+              { label: '💧 膀胱充盈度（尿意）', hint: '0 = 刚上完厕所，≥82 会触发去洗手间暂离' },
+              h(NumControl, { value: vBladder, min: 0, max: 100, onChange: (v) => patchField('bladder', v) })
+            )
+          : null,
+        snap.dietEnabled !== false
+          ? h(
+              Row,
+              { label: `🍱 今日已吃正餐配额（上限 ${mealQuota.max} 顿）`, hint: '归零后闲时可重新吃正餐；拉满后手头没吃的只能找主人讨食' },
+              h(NumControl, { value: vMealsUsed, min: 0, max: Math.max(5, mealQuota.max), onChange: (v) => patchField('mealsUsed', v), suffix: '顿' })
+            )
+          : null,
         cyc.enabled
           ? h(
               Row,

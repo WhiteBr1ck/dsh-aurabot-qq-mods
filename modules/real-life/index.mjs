@@ -67,7 +67,7 @@ const MODULE_DESC =
 export default {
   id: 'real-life',
   name: '生理模块',
-  version: '1.4.0',
+  version: '1.4.1',
   api: 1,
   description: MODULE_DESC,
   flag: 'enabled',
@@ -338,6 +338,21 @@ export default {
           await flushWakeMissed(act.reason, act.missed, act.dream)
         } else if (act.type === 'generate-dream') {
           await generateAiDream(act)
+        } else if (act.type === 'sleep-goodnight') {
+          // 启动后 2 分钟内或无法主动发私聊时，直接静默切入睡眠，避免重启时乱发晚安或卡在 pendingSleep
+          if ((!ignoreStartupGrace && Date.now() - startedAt < 2 * 60_000) || !canProactiveToOwner()) {
+            engine.activatePendingSleep()
+            continue
+          }
+          const cfg = api.config()
+          const owner = cfg.ownerName || '主人'
+          const prompt =
+            `【系统提醒，不是${owner}说的话】现在已经到你平时睡觉的时间了（${act.reason || '到点睡觉'}），你准备钻进被窝睡觉。` +
+            `请用你平时的语气自然地跟${owner}道一声晚安（一两句就好，别机械报时），说完这句就会安心入睡。`
+          const ok = await pushPromptToPrivate(cfg.ownerQQ, owner, prompt)
+          if (!ok) {
+            engine.activatePendingSleep()
+          }
         } else if (act.type === 'hunger-nudge') {
           if (!ignoreStartupGrace && Date.now() - startedAt < 10 * 60_000) continue
           if (!canProactiveToOwner()) continue
@@ -608,9 +623,13 @@ export default {
         }
       }
       if (res.woken) {
-        api.log.info(`真人化：她在${res.stage?.label || '睡眠'}中被 ${msg.nickname} 吵醒了（唤醒概率 ${Math.round((res.wakeChance || 0) * 100)}%）`)
+        if (res.retained) {
+          api.log.info(`真人化：刚道完晚安准备入睡就被 ${msg.nickname} 叫住/挽留，已取消入睡继续陪聊`)
+        } else {
+          api.log.info(`真人化：她在${res.stage?.label || '睡眠'}中被 ${msg.nickname} 吵醒了（唤醒概率 ${Math.round((res.wakeChance || 0) * 100)}%）`)
+        }
         if (outboundQueue.count() > 0) {
-          flushOutboundQueue('被消息叫醒').catch(() => {})
+          flushOutboundQueue(res.retained ? '睡前被叫住' : '被消息叫醒').catch(() => {})
         }
       }
       return false

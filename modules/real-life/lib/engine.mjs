@@ -42,6 +42,7 @@ export const DEFAULTS = {
   chatEnergyCost: 0.2,
   sleepAt: '23:30',
   wakeAt: '07:45',
+  sleepGoodnight: 'off', // 'off' 静默入睡 | 'recent' 2小时内聊过才主动道晚安 | 'always' 睡前必主动道晚安
   napEnabled: true,
   aiDream: true,
   // 如厕与晚间洗澡/吹头发暂离
@@ -77,6 +78,32 @@ export function normalizeOutboundMode(raw) {
   const s = String(raw || '').trim().toLowerCase()
   if (s === 'drop' || s === 'discard') return 'drop'
   return 'queue'
+}
+
+export function normalizeGoodnightMode(raw) {
+  const s = String(raw || '').trim().toLowerCase()
+  if (s === 'always' || s === 'on' || s === 'true') return 'always'
+  if (s === 'recent' || s === 'chat') return 'recent'
+  return 'off'
+}
+
+/** 识别主人明确禁止睡觉/挽留继续聊的语句（排除「别睡太晚/别睡着凉」等关心语） */
+export const SLEEP_FORBID_RE =
+  /(?:不准|不许|禁止|先别|别|不要|不让|不给)(?:你|自己)?(?:去|先|马上去|立刻去)?睡(?:觉|了|着|啦|哦|呀|嘛|吧)?(?![太晚着凉地板沙发过头懒觉冷])|(?:再|多|先)陪我(?:聊|说|呆|待|玩|一会儿|一会|会)|陪我(?:再|多)(?:聊|说|呆|待|玩)|(?:等等|晚点|迟点|等会|等会儿|聊完)再睡|晚点睡|别走|不准走|醒着陪我/
+
+const GOODNIGHT_ACK_TOKEN_RE =
+  /^(?:晚安+|安安+|安|午安+|早安+|好梦|做个好梦|睡吧|快睡吧?|去睡吧?|快去睡吧?|乖乖睡吧?|早点睡吧?|好|好的|好呀|好啦|好哦|好哒|嗯+|行|拜拜|88|gn|goodnight|zzz+|抱抱|亲亲|摸摸头|贴贴|爱你|么么哒?)$/i
+
+/** 判断消息是否只是简短的道别/晚安回应（刚说完晚安后收到这类回应时保持入睡，不打扰） */
+export function isPureGoodnightAck(text) {
+  const cleaned = String(text || '')
+    .replace(/[\u{1F300}-\u{1FAFF}\u2600-\u27BF\uFE0F]/gu, ' ')
+    .replace(/[()（）【】[\]「」『』""''`~～!！。.…·?？、]+/g, ' ')
+    .trim()
+  if (!cleaned) return false
+  const tokens = cleaned.split(/[\s,，;；]+/).filter(Boolean)
+  if (!tokens.length || tokens.length > 4) return false
+  return tokens.every((tok) => GOODNIGHT_ACK_TOKEN_RE.test(tok))
 }
 
 const DEFAULT_LOCK_MAX_MIN = {
@@ -376,6 +403,7 @@ export function createRealLifeEngine({
       groggyUntil: 0,
       missedWhileAsleep: [],
       interruptedSleep: null,
+      retainedFromSleep: null,
       dreams: [],
       recentDreamMotifs: [],
       locks: {
@@ -552,6 +580,10 @@ export function createRealLifeEngine({
       state.interruptedSleep = null
       dirty = true
     }
+    if (state.retainedFromSleep) {
+      state.retainedFromSleep = null
+      dirty = true
+    }
     if (includeConfessions && state.confessions?.length) {
       state.confessions = []
       dirty = true
@@ -585,6 +617,7 @@ export function createRealLifeEngine({
     if (state.groggyUntil && now >= state.groggyUntil) state.groggyUntil = 0
     if (state.interruptedAway && now >= state.interruptedAway.until) state.interruptedAway = null
     if (state.interruptedSleep && now >= state.interruptedSleep.until) state.interruptedSleep = null
+    if (state.retainedFromSleep && now >= state.retainedFromSleep.until) state.retainedFromSleep = null
     for (const k of ['eat', 'bathroom', 'shower', 'sleep']) isLocked(k, now)
   }
 
@@ -776,13 +809,15 @@ export function createRealLifeEngine({
     return enterAway({ kind: p.kind, durationMin: p.durationMin, nextHairMin: p.nextHairMin, now, reason: '聊完暂离' })
   }
 
-  function schedulePendingSleep({ kind = 'night', approved = true, now = nowFn() } = {}) {
-    state.locks.sleep = null
+  function schedulePendingSleep({ kind = 'night', approved = true, goodnight = false, reason = '', now = nowFn() } = {}) {
+    if (!goodnight) state.locks.sleep = null
     state.pendingAway = null
     state.pendingSleep = {
       kind: kind === 'nap' ? 'nap' : 'night',
       label: kind === 'nap' ? '午休小睡' : '睡眠',
       approved: Boolean(approved),
+      goodnight: Boolean(goodnight),
+      reason: String(reason || ''),
       createdAt: now,
     }
     save()
@@ -794,8 +829,8 @@ export function createRealLifeEngine({
     const p = state.pendingSleep
     state.pendingSleep = null
     if (isLocked('sleep', now)) return null
-    const reason = normalizeAutonomyMode(cfg().autonomyMode) === 'free' ? '自主入睡' : '主人催去睡'
-    return enterSleep({ kind: p.kind, now, reason })
+    const reason = p.reason || (normalizeAutonomyMode(cfg().autonomyMode) === 'free' ? '自主入睡' : '主人催去睡')
+    return enterSleep({ kind: p.kind, now, reason, justSaidGoodnight: true })
   }
 
   function finishAwayNow(now = nowFn(), { skipHair = true, interrupted = false } = {}) {
@@ -826,7 +861,7 @@ export function createRealLifeEngine({
     return { finished: true, label: returnLabel, prevLabel: prev.label, queued }
   }
 
-  function enterSleep({ kind = 'night', durationMin, forcedStage = '', now = nowFn(), reason = '作息入睡' } = {}) {
+  function enterSleep({ kind = 'night', durationMin, forcedStage = '', now = nowFn(), reason = '作息入睡', justSaidGoodnight = false } = {}) {
     const c = cfg()
     const wt = wallTime(now, c.timeZone)
     let plannedWakeAt
@@ -865,6 +900,7 @@ export function createRealLifeEngine({
       dreamPending: false,
       forcedStage: forcedStage || '',
       forcedUntil: forcedStage ? now + 30 * 60_000 : 0,
+      justSaidGoodnight: Boolean(justSaidGoodnight),
       reason,
     }
     if (forcedStage === 'rem') recordDream(now)
@@ -911,9 +947,10 @@ export function createRealLifeEngine({
     }
   }
 
-  function wakeUpNow(now = nowFn(), reason = '自然醒') {
+  function wakeUpNow(now = nowFn(), reason = '自然醒', { groggy = true } = {}) {
     if (state.mode !== 'asleep' || !state.sleep) return { woken: false, missed: [], dream: null }
-    const sleptHours = Math.max(0.1, (now - state.sleep.sleptAt) / 3_600_000)
+    const actualSleptHours = Math.max(0, (now - state.sleep.sleptAt) / 3_600_000)
+    const sleptHours = Math.max(0.1, actualSleptHours)
     const wasNap = state.sleep.kind === 'nap'
     const sleepReason = state.sleep.reason || ''
     const lastDream = state.sleep.dreamLogged ? state.dreams[0] || null : null
@@ -922,9 +959,11 @@ export function createRealLifeEngine({
     if (reason === '自然醒' && !wasNap && sleepReason !== '困极入睡') {
       state.wokeNaturalCycle = sleepCycleKey(now, cfg())
     }
-    const gain = reason === '被叫醒' ? Math.min(35, sleptHours * 10) : wasNap ? 26 : Math.max(55, sleptHours * 11)
-    state.energy = Math.round(clamp(reason === '自然醒' && !wasNap ? Math.max(88, state.energy + gain) : state.energy + gain, 18, 98))
-    if (reason === '被叫醒') state.groggyUntil = now + 12 * 60_000
+    if (groggy !== false || actualSleptHours >= 0.15) {
+      const gain = reason === '被叫醒' ? Math.min(35, sleptHours * 10) : wasNap ? 26 : Math.max(55, sleptHours * 11)
+      state.energy = Math.round(clamp(reason === '自然醒' && !wasNap ? Math.max(88, state.energy + gain) : state.energy + gain, 18, 98))
+    }
+    if (reason === '被叫醒' && groggy !== false) state.groggyUntil = now + 12 * 60_000
     const missed = state.missedWhileAsleep.splice(0, state.missedWhileAsleep.length)
     addLog('醒来', `${reason}（精力 ${state.energy}/100${missed.length ? `，未读 ${missed.length} 条` : ''}）`, now)
     save()
@@ -1121,7 +1160,8 @@ export function createRealLifeEngine({
       state.lastOwnerChatAt = now
     }
 
-    // 主人私聊明确下达禁令时的兜底识别（防止模型漏调工具导致偷跑）
+    // 主人私聊明确下达禁令/挽留时的兜底识别（防止模型漏调工具导致偷跑）
+    let ownerRetainedSleep = false
     if (isOwner && msg?.kind === 'private' && text) {
       if (/(不准|不许|禁止|先别)(你|自己)?(去|上)*(厕所|洗手间|小号|大号)|憋着(?![笑坏气话])/.test(text)) {
         setLock('bathroom', true, { reason: '主人命令憋着', now })
@@ -1132,12 +1172,18 @@ export function createRealLifeEngine({
       if (/(不准|不许|禁止|先别)(你|自己)?(去)?洗澡/.test(text)) {
         setLock('shower', true, { reason: '主人让先别洗澡', now })
       }
-      if (/(不准|不许|禁止|先别)(你|自己)?(去)?睡觉/.test(text)) {
-        setLock('sleep', true, { reason: '主人让先别睡', now })
+      if (SLEEP_FORBID_RE.test(text)) {
+        ownerRetainedSleep = true
+        setLock('sleep', true, { reason: '主人挽留先别睡', now })
       }
-      if ((state.pendingAway || state.pendingSleep) && /(不准去|不许去|别去|先别去|先别睡|别睡|等会再|聊完再|憋着)/.test(text)) {
+      if (state.pendingAway && /(不准去|不许去|别去|先别去|等会再|聊完再|憋着)/.test(text)) {
         state.pendingAway = null
+        save()
+      }
+      // 正在道晚安准备入睡时，只要主人发来的不是纯道别词（如 晚安/睡吧/好梦），立刻取消挂起入睡，防止说完晚安仍被切走
+      if (state.pendingSleep && !isPureGoodnightAck(text)) {
         state.pendingSleep = null
+        state.retainedFromSleep = { locked: ownerRetainedSleep || isLocked('sleep', now), until: now + 3 * 60_000 }
         save()
       }
     }
@@ -1231,11 +1277,26 @@ export function createRealLifeEngine({
       }
     }
 
-    // 2. 睡眠态：按浅睡/深睡/REM 阶段概率决定能不能叫醒
+    // 2. 睡眠态：刚躺下 5 分钟内被主人叫住（非纯晚安道别）100% 立刻留住；其余按浅睡/深睡/REM 阶段概率决定能不能叫醒
     if (state.mode === 'asleep' && state.sleep) {
       const st = sleepStageAt(now)
       if (msg?.kind === 'group' && !msg?.mentioned) {
         return { intercepted: true, woken: false, reason: 'sleep-group-unmentioned', stage: st }
+      }
+      const justLayDown = !state.sleep.forcedStage && now - (state.sleep.sleptAt || 0) < 5 * 60_000
+      if (
+        isOwner &&
+        msg?.kind === 'private' &&
+        justLayDown &&
+        (ownerRetainedSleep || (state.sleep.justSaidGoodnight && text.length > 0 && !isPureGoodnightAck(text)))
+      ) {
+        if (simulated) {
+          return { intercepted: false, woken: true, retained: true, simulated: true, stage: st, wakeChance: 1.0 }
+        }
+        const res = wakeUpNow(now, '睡前被叫住', { groggy: false })
+        state.retainedFromSleep = { locked: ownerRetainedSleep || isLocked('sleep', now), until: now + 3 * 60_000 }
+        save()
+        return { intercepted: false, woken: true, retained: true, stage: st, wakeChance: 1.0, missed: res.missed }
       }
       let chance = st ? st.wakeChance : 0.4
       if (msg?.kind === 'group') chance *= 0.45
@@ -1389,8 +1450,10 @@ export function createRealLifeEngine({
     const autonomy = normalizeAutonomyMode(c.autonomyMode)
     const isFree = autonomy === 'free'
     const isPassive = autonomy === 'passive'
-    // 全自动模式下只在刚发完消息的 2 分钟内避免硬抢中断，其余完全自主行动（仍尊重显式禁令）
-    const chatProtected = isFree
+    const goodnightMode = normalizeGoodnightMode(c.sleepGoodnight)
+    // 吃饭/加餐不阻断聊天：全自动模式下 2 分钟后可自行干饭；
+    // 但洗澡/上厕所/静默入睡会切离聊天，全模式统一遵守 chatIdleMinutes（默认 15 分钟），防止隔 3 分钟突然失联
+    const dietProtected = isFree
       ? state.lastOwnerChatAt > 0 && now - state.lastOwnerChatAt < Math.min(2, idleMin) * 60_000
       : ownerChatting
     const mealQuota = Math.round(numCfg(c.dailyMealQuota, 3, 0, 10))
@@ -1442,7 +1505,7 @@ export function createRealLifeEngine({
 
     // 4. 一日三餐配额自理 + 跨零点支持 + 全自动/加餐自理
     if (c.dietEnabled) {
-      if (!isPassive && c.autoMeal !== false && !chatProtected && !isLocked('eat', now) && mealsRec.usedCount < mealQuota) {
+      if (!isPassive && c.autoMeal !== false && !dietProtected && !isLocked('eat', now) && mealsRec.usedCount < mealQuota) {
         const slotBounds = mealSlotWindows(c, rDay)
         let ateScheduled = false
         for (const [slot, startH, endH] of slotBounds) {
@@ -1468,7 +1531,7 @@ export function createRealLifeEngine({
       }
 
       // 全自动模式（或手动开启 autoSnack）下：正餐配额吃完仍很饿时，自己找零食/夜宵垫肚子（不求权限）
-      const canSelfSnack = !isPassive && !chatProtected && !isLocked('eat', now) && (isFree || c.autoSnack === true)
+      const canSelfSnack = !isPassive && !dietProtected && !isLocked('eat', now) && (isFree || c.autoSnack === true)
       if (
         canSelfSnack &&
         state.hunger >= 74 &&
@@ -1505,8 +1568,29 @@ export function createRealLifeEngine({
       }
     }
 
-    // 热聊陪伴保护中（日常模式）或处于被动听令模式时：不擅自洗澡、不擅自上厕所、不擅自入睡
-    if (chatProtected || isPassive) {
+    // 全自动模式 + 开启「睡前主动道晚安」时：聊天间隙停顿满 3 分钟且已到睡觉点，主动发一句晚安准备入睡（绝不静默失联）
+    const inSleepNow = c.sleepEnabled && inHourWindow(wt.hourFloat, sleepH, wakeH)
+    const remToWakeNow = hoursBetween(wt.hourFloat, wakeH)
+    const canAutoSleepNow = inSleepNow && remToWakeNow >= 0.75 && state.wokeNaturalCycle !== cycleKey
+    const chatPaused3m = state.lastOwnerChatAt > 0 && now - state.lastOwnerChatAt >= Math.min(3, idleMin) * 60_000
+    if (
+      isFree &&
+      ownerChatting &&
+      chatPaused3m &&
+      goodnightMode !== 'off' &&
+      c.sleepEnabled &&
+      canAutoSleepNow &&
+      !isLocked('sleep', now) &&
+      !state.pendingSleep &&
+      !state.pendingAway
+    ) {
+      schedulePendingSleep({ kind: 'night', approved: true, goodnight: true, reason: '到点睡觉', now })
+      actions.push({ type: 'sleep-goodnight', reason: '到点睡觉' })
+      return { actions }
+    }
+
+    // 热聊陪伴保护中（全模式遵守 chatIdleMinutes，不静默断联）或处于被动听令模式时：不擅自洗澡、不擅自上厕所、不擅自静默入睡
+    if (ownerChatting || isPassive) {
       save()
       return { actions }
     }
@@ -1537,15 +1621,19 @@ export function createRealLifeEngine({
       }
     }
 
-    // 7. 睡眠与中段小睡调度（支持 05:00~14:00 等任意昼夜作息；关闭精力条后仅按作息时间表入睡，不再因精力耗尽提前睡）
-    if (c.sleepEnabled && !isLocked('sleep', now)) {
-      const inSleep = inHourWindow(wt.hourFloat, sleepH, wakeH)
-      const remToWake = hoursBetween(wt.hourFloat, wakeH)
-      // 距本次起床点不足 45 分钟（0.75h）或本周期已经自然醒，不再自动回睡，彻底杜绝「起床→上厕所→再入睡」连锁
-      const canAutoSleep = inSleep && remToWake >= 0.75 && state.wokeNaturalCycle !== cycleKey
+    // 7. 睡眠与中段小睡调度（支持 05:00~14:00 等任意昼夜作息；支持睡前主动道晚安）
+    if (c.sleepEnabled && !isLocked('sleep', now) && !state.pendingSleep) {
       const exhausted = energyOn && state.energy <= 8
-      if (canAutoSleep || exhausted) {
-        enterSleep({ kind: 'night', now, reason: exhausted && !canAutoSleep ? '困极入睡' : '到点睡觉' })
+      if (canAutoSleepNow || exhausted) {
+        const sleepReason = exhausted && !canAutoSleepNow ? '困极入睡' : '到点睡觉'
+        const chattedRecently = state.lastOwnerChatAt > 0 && now - state.lastOwnerChatAt <= 2 * 3_600_000
+        const wantGoodnight = goodnightMode === 'always' || (goodnightMode === 'recent' && chattedRecently)
+        if (wantGoodnight) {
+          schedulePendingSleep({ kind: 'night', approved: true, goodnight: true, reason: sleepReason, now })
+          actions.push({ type: 'sleep-goodnight', reason: sleepReason })
+          return { actions }
+        }
+        enterSleep({ kind: 'night', now, reason: sleepReason })
         return { actions }
       }
       const napStart = normHour(baseWakeH + 5.35)
@@ -1554,7 +1642,7 @@ export function createRealLifeEngine({
         c.napEnabled &&
         energyOn &&
         state.nappedYmd !== rDay &&
-        !inSleep &&
+        !inSleepNow &&
         inHourWindow(wt.hourFloat, napStart, napEnd) &&
         state.energy <= 62
       ) {
@@ -1706,6 +1794,14 @@ export function createRealLifeEngine({
       if (isl.dream?.summary) {
         lines.push(`睡着时你还模糊${isl.dream.summary}（想提就随口带半句，不想提可忽略）。`)
       }
+    }
+
+    if (state.retainedFromSleep && now < state.retainedFromSleep.until) {
+      lines.push(
+        state.retainedFromSleep.locked
+          ? '【睡前被挽留】你刚才刚道完晚安准备去睡，主人立刻开口挽留不让你睡；你已取消入睡并锁定暂缓睡觉，拿起手机乖乖接着陪主人说话吧。'
+          : '【睡前被叫住】你刚才刚道完晚安准备躺下睡，主人立刻又找你说话了；你先拿起手机回应主人（如果主人想让你继续陪聊，调用 real_life_routine(action="forbid", activity="sleep") 留下来陪他；如果只是顺口说件事，说完可再重新调用 sleep 去睡）。'
+      )
     }
 
     if (state.confessions?.length) {
@@ -2098,6 +2194,7 @@ export function createRealLifeEngine({
         state.interruptedAway = null
         state.sleep = null
         state.interruptedSleep = null
+        state.retainedFromSleep = null
         state.groggyUntil = 0
         state.hunger = 24
         state.energy = 85
@@ -2150,6 +2247,7 @@ export function createRealLifeEngine({
       autonomyMode: normalizeAutonomyMode(c.autonomyMode),
       awayOutboundMode: normalizeOutboundMode(c.awayOutboundMode),
       outboundQueueMax: Math.round(numCfg(c.outboundQueueMax, 20, 1, 100)),
+      sleepGoodnight: normalizeGoodnightMode(c.sleepGoodnight),
       aiDream: Boolean(c.aiDream),
       autoSnack: Boolean(c.autoSnack),
       rates: {

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
 import { wallTime, parseHm, formatHm, daysBetweenYmd, shiftYmd, inHourWindow, normHour, hoursBetween, routineDayYmd } from '../lib/clock.mjs'
-import { createRealLifeEngine, classifyFood, DREAM_POOL } from '../lib/engine.mjs'
+import { createRealLifeEngine, classifyFood, DREAM_POOL, SLEEP_FORBID_RE, isPureGoodnightAck } from '../lib/engine.mjs'
 import { createOutboundQueue } from '../lib/outbound-queue.mjs'
 import mod from '../index.mjs'
 
@@ -706,10 +706,13 @@ test('v1.2: full-auto mode (free) acts without asking permission, supports self-
     assert.match(freeCtx, /不用请示|不用征求/)
     assert.doesNotMatch(freeCtx, /请示批准|没经主人同意不敢自己先睡/)
 
-    // 仅过 3 分钟（远小于 chatIdleMinutes=15）：全自动模式自动先吃零食再处理如厕/洗澡
+    // 过 3 分钟：全自动模式可先自主吃零食/加餐（不打断聊天），但绝不 3 分钟就偷偷静默切走暂离；满 16 分钟真正停聊后才自动切入暂离
     now += 3 * 60_000
     eng.tick(now)
     assert.ok(eng.state.hunger < 70, `expected free mode auto-snack after 3m, got hunger=${eng.state.hunger}`)
+    assert.equal(eng.state.mode, 'awake', 'must not silently ghost into away after only 3m pause')
+    now += 13 * 60_000
+    eng.tick(now)
     assert.equal(eng.state.mode, 'away')
     eng.finishAwayNow(now + 3 * 60_000)
 
@@ -721,7 +724,7 @@ test('v1.2: full-auto mode (free) acts without asking permission, supports self-
       { isOwner: true, now }
     )
     assert.equal(eng.isLocked('bathroom', now), true)
-    now += 5 * 60_000
+    now += 16 * 60_000
     eng.updateValues({ bladder: 92, showeredToday: true, energy: 80, hunger: 20 }, now)
     eng.tick(now)
     assert.equal(eng.state.mode, 'awake', 'explicit forbid lock must still hold in free mode')
@@ -1168,6 +1171,131 @@ test('v1.4.0: independent energy toggle, configurable natural/chat drain rates, 
     assert.doesNotMatch(statusRes.message, /饥饿与配额|精力 |尿意\/膀胱|生理周期：/)
     const eatBlocked = await tools.find((t) => t.name === 'real_life_routine').execute({ action: 'go', activity: 'eat' })
     assert.equal(eatBlocked.ok, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v1.4.1: sleepGoodnight proactive farewell & 5-minute zero-miss owner retention right after goodnight', async () => {
+  // 1. 挽留/禁睡正则 & 纯晚安道别判定（防止误伤「别睡太晚/别睡着凉」）
+  assert.equal(SLEEP_FORBID_RE.test('别睡！再陪我聊会儿'), true)
+  assert.equal(SLEEP_FORBID_RE.test('先别睡'), true)
+  assert.equal(SLEEP_FORBID_RE.test('不准睡了'), true)
+  assert.equal(SLEEP_FORBID_RE.test('晚点再睡嘛'), true)
+  assert.equal(SLEEP_FORBID_RE.test('别睡太晚哦'), false)
+  assert.equal(SLEEP_FORBID_RE.test('盖好被子别睡着凉了'), false)
+  assert.equal(isPureGoodnightAck('晚安～好梦❤️'), true)
+  assert.equal(isPureGoodnightAck('嗯嗯，快去睡吧'), true)
+  assert.equal(isPureGoodnightAck('等等，刚忘跟你说一件事'), false)
+  assert.equal(isPureGoodnightAck('别睡'), false)
+
+  // 2. free 模式 + sleepGoodnight: 'always'，到 05:25 停聊满 3 分钟会先发出 sleep-goodnight 而不是静默失联
+  let now = Date.parse('2026-12-03T21:20:00Z') // 2026-12-04 05:20 CST
+  const eng = createRealLifeEngine({
+    getSettings: () => ({
+      autonomyMode: 'free',
+      chatIdleMinutes: 15,
+      sleepEnabled: true,
+      sleepAt: '05:00',
+      wakeAt: '14:00',
+      sleepGoodnight: 'always',
+      showerEnabled: false,
+      bathroomEnabled: false,
+      dietEnabled: false,
+    }),
+    nowFn: () => now,
+    rngFn: () => 0.99, // 即使随机数极高（常规浅睡叫不醒），5 分钟内挽留也必须 100% 留住！
+  })
+  eng.onIncomingMessage(
+    { kind: 'private', chatId: 'private:100', userId: '100', nickname: '主人', text: '刚才说到哪啦' },
+    { isOwner: true, now }
+  )
+  // 过 4 分钟：发出 sleep-goodnight + 挂起 pendingSleep（不静默直接 asleep）
+  now += 4 * 60_000
+  const tGn = eng.tick(now)
+  assert.equal(eng.state.mode, 'awake')
+  assert.ok(eng.state.pendingSleep)
+  assert.ok(tGn.actions.some((a) => a.type === 'sleep-goodnight'))
+
+  // 模拟她发完晚安正式切入 asleep
+  eng.activatePendingSleep(now + 10_000)
+  assert.equal(eng.state.mode, 'asleep')
+
+  // 情况 A：20 秒后主人回「晚安，好梦～」→ 纯道别词，保持安心入睡不被打扰
+  const ackRes = eng.onIncomingMessage(
+    { kind: 'private', chatId: 'private:100', userId: '100', nickname: '主人', text: '晚安，好梦～' },
+    { isOwner: true, now: now + 30_000 }
+  )
+  assert.equal(ackRes.intercepted, true)
+  assert.equal(eng.state.mode, 'asleep')
+
+  // 情况 B：1 分钟后主人突然发一条未硬编码的口语「等等，刚忘跟你说一件事！」→ 5 分钟内非道别词 100% 留住不迷糊！
+  const catchRes = eng.onIncomingMessage(
+    { kind: 'private', chatId: 'private:100', userId: '100', nickname: '主人', text: '等等，刚忘跟你说一件事！' },
+    { isOwner: true, now: now + 70_000 }
+  )
+  assert.equal(catchRes.intercepted, false)
+  assert.equal(catchRes.woken, true)
+  assert.equal(catchRes.retained, true)
+  assert.equal(eng.state.mode, 'awake')
+  assert.equal(eng.state.groggyUntil, 0)
+  const catchCtx = eng.buildContext({ chat: { chatId: 'private:100', kind: 'private' }, isOwner: true, now: now + 70_000 })
+  assert.match(catchCtx, /睡前被叫住/)
+
+  // 情况 C：再次入睡后 20 秒主人说「别睡！再陪我聊会儿」→ 100% 取消入睡 + 自动上 sleep 锁 + 上下文提示被挽留
+  eng.enterSleep({ kind: 'night', now: now + 120_000, reason: '到点睡觉' })
+  const retainRes = eng.onIncomingMessage(
+    { kind: 'private', chatId: 'private:100', userId: '100', nickname: '主人', text: '别睡！再陪我聊会儿' },
+    { isOwner: true, now: now + 140_000 }
+  )
+  assert.equal(retainRes.intercepted, false)
+  assert.equal(retainRes.retained, true)
+  assert.equal(eng.state.mode, 'awake')
+  assert.equal(eng.isLocked('sleep', now + 140_000), true)
+  const retainCtx = eng.buildContext({ chat: { chatId: 'private:100', kind: 'private' }, isOwner: true, now: now + 140_000 })
+  assert.match(retainCtx, /睡前被挽留/)
+
+  // 3. 模块层 handleEngineActions 处理 sleep-goodnight：向主人私聊推晚安提醒，且在闭嘴时自动降级静默入睡
+  const dir = mkdtempSync(join(tmpdir(), 'rl-gn-'))
+  try {
+    const pushed = []
+    let isMutedFlag = false
+    const mockApi = {
+      id: 'real-life',
+      dir,
+      dataDir: () => dir,
+      config: () => ({ enabled: true, dryRun: false, ownerQQ: '123456', ownerName: '主人' }),
+      settings: () => ({ ...mod.defaults, sleepGoodnight: 'always' }),
+      saveSettings: () => {},
+      isOwner: (uid) => String(uid) === '123456',
+      log: { info() {}, warn() {}, error() {}, debug() {} },
+      context: () => () => {},
+      rule: () => () => {},
+      on: () => () => {},
+      tool: () => () => {},
+      defineTool: (s) => s,
+      command: () => () => {},
+      route: () => () => {},
+      every: () => () => {},
+      later: () => () => {},
+      onDispose: () => () => {},
+      use: () => null,
+      core: {
+        mutes: { muted: () => isMutedFlag },
+        hub: {
+          turnSendersAllOwner: () => true,
+          pushToSession: async (chat, content) => { pushed.push({ chat, text: content[0].text }) },
+        },
+      },
+    }
+    const exported = mod.setup(mockApi)
+    await exported.handleEngineActions([{ type: 'sleep-goodnight', reason: '到点睡觉' }], { ignoreStartupGrace: true })
+    assert.equal(pushed.length, 1)
+    assert.match(pushed[0].text, /道一声晚安/)
+
+    isMutedFlag = true
+    await exported.handleEngineActions([{ type: 'sleep-goodnight', reason: '到点睡觉' }], { ignoreStartupGrace: true })
+    assert.equal(pushed.length, 1, 'muted owner should not receive proactive goodnight')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

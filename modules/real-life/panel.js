@@ -28,6 +28,7 @@ const DEFAULT_CFG = {
   chatEnergyCost: 0.2,
   sleepAt: '23:30',
   wakeAt: '07:45',
+  sleepGoodnight: 'off',
   napEnabled: true,
   aiDream: true,
   bathroomEnabled: true,
@@ -685,7 +686,7 @@ return function RealLifePanel({ settings = {}, draftSettings, setSettings, save,
         Row,
         {
           label: '聊天陪伴保护时长',
-          hint: '日常/被动模式下，跟主人私聊后的这段时间内不会擅自离开；全自动模式下仅保留最多 2 分钟防打断缓冲，其余由她自由决定',
+          hint: '跟主人私聊后的这段时间内不会后台静默切走洗澡/上厕所/静默入睡；全自动模式下若开启「睡前主动道晚安」，到点停聊满 3 分钟会先主动道晚安再睡',
         },
         h(CfgNum, {
           value: curCfg.chatIdleMinutes,
@@ -941,6 +942,24 @@ return function RealLifePanel({ settings = {}, draftSettings, setSettings, save,
           value: curCfg.wakeAt ?? '',
           onChange: (e) => putCfg({ wakeAt: e.target.value }),
         })
+      ),
+      h(
+        Row,
+        {
+          label: '睡前主动道晚安',
+          hint: '开启后到点入睡前会先主动发一句晚安再入睡；发完晚安 5 分钟内只要你发非道别消息（或说「别睡」）都会 100% 把她留住继续陪聊',
+        },
+        Select
+          ? h(Select, {
+              value: curCfg.sleepGoodnight || 'off',
+              onChange: (v) => putCfg({ sleepGoodnight: v }),
+              options: [
+                { value: 'off', label: '静默入睡（不主动发晚安，零 Token）' },
+                { value: 'recent', label: '近期聊过才道晚安（2 小时内聊过才发晚安）' },
+                { value: 'always', label: '睡前必道晚安（每次到点入睡前都主动发晚安）' },
+              ],
+            })
+          : null
       ),
       h(
         Row,
